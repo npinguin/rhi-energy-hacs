@@ -20,7 +20,8 @@
           "strategy": "Stratégie et priorités",
           "metering": "Mesures",
           "planner": "Optimisation de la planification",
-          "frontend": "Carte du tableau de bord"
+          "frontend": "Carte du tableau de bord",
+          "local_yaml": "Paramètres Energy / YAML expert"
         }
       },
       "pricing": {
@@ -43,7 +44,8 @@
           "solar": "Solaire",
           "grid": "Réseau électrique",
           "ev_charging": "Recharge de véhicules",
-          "resilience": "Résilience"
+          "resilience": "Résilience",
+          "battery_capabilities": "Spécifications des batteries"
         }
       },
       "home": {
@@ -82,7 +84,9 @@
         "description": "Définissez quand l'énergie du réseau peut alimenter la batterie domestique et les charges flexibles.",
         "data": {
           "home_battery_policy": "Politique réseau de la batterie",
-          "flexible_load_policy": "Politique réseau des charges flexibles"
+          "flexible_load_policy": "Politique réseau des charges flexibles",
+          "import_capacity_limit": "Limite d'importation du site (kW)",
+          "export_capacity_limit": "Limite d'exportation du site (kW)"
         }
       },
       "ev_charging": {
@@ -117,9 +121,13 @@
         "description": "Choisissez le planificateur actif ou configurez une connexion externe. Le planificateur intégré RHI Deterministic ne requiert pas de connexion ; une connexion ne donne pas l'autorisation d'exécuter des commandes.",
         "menu_options": {
           "planner_selection": "Planificateur actif (RHI Deterministic / fournisseur configuré)",
+          "core_planning_publication": "Publication d’activités vers Core Planning (lecture seule)",
           "emhass": "Connexion EMHASS (lecture seule avant validation)",
           "haeo": "Intégration HAEO (adaptateur non validé)",
-          "akkudoktor_eos": "Point d'accès Akkudoktor EOS (adaptateur non validé)"
+          "akkudoktor_eos": "Point d'accès Akkudoktor EOS (adaptateur non validé)",
+          "core_finance_forecast": "Connexion Core Finance",
+          "core_finance_yaml": "YAML expert Core Finance",
+          "planner_yaml": "YAML expert de planification"
         }
       },
       "emhass": {
@@ -146,6 +154,13 @@
           "timeout_seconds": "Délai d'attente (secondes)"
         }
       },
+      "core_planning_publication": {
+        "title": "Publication d’activités vers Core Planning (lecture seule)",
+        "description": "Activer uniquement après vérification que la publication Basic correspondante n'est plus active. Les activités Energy restent consultatives, sans commande physique Core.",
+        "data": {
+          "core_planning_activity_publication": "Publier les activités Energy vers Core Planning"
+        }
+      },
       "planner_selection": {
         "title": "Energy Planning › Planificateur actif",
         "description": "RHI Deterministic est toujours disponible sans connexion. Les autres fournisseurs apparaissent après configuration ou sélection antérieure. Un fournisseur indisponible ou non validé maintient l'exécution en HOLD ; la planification de base reste visible.",
@@ -159,6 +174,90 @@
         "data": {
           "enable_ux": "Activer Energy UX intégrée"
         }
+      },
+      "core_finance_forecast": {
+        "title": "Connexion Core Finance",
+        "description": "Publie uniquement les prévisions complètes et futures d'import/export réseau en kWh. Utilisez l'identifiant de site exact de Core Finance. Activer seulement après retrait de la source Basic équivalente. Core Finance reste responsable de la valorisation et du journal. Les deux optimiseurs peuvent utiliser les tarifs d’achat et d’injection de Core Finance par intervalle, indépendamment de la publication des prévisions. Si le service est indisponible, les tarifs locaux restent le recours.",
+        "data": {
+          "core_finance_forecast_publication": "Publier les prévisions kWh qualifiées vers Core Finance",
+          "core_finance_forecast_site_id": "Identifiant du site Core Finance",
+          "core_finance_optimizer_tariffs": "Utiliser les tarifs d’achat et d’injection Core Finance dans les deux optimiseurs (EUR)"
+        }
+      },
+      "battery_capabilities": {
+        "title": "Spécifications des batteries",
+        "description": "Sélectionnez une batterie physique existante.",
+        "data": {
+          "battery": "Batterie"
+        }
+      },
+      "battery_capability": {
+        "title": "Spécifications des batteries",
+        "description": "Saisissez les spécifications documentées de l'équipement installé. Laissez les valeurs inconnues vides. Ces réglages limitent uniquement la planification et ne modifient pas le matériel.",
+        "data": {
+          "soc_max_pct": "SoC maximal de fonctionnement (%)",
+          "charge_efficiency_pct": "Rendement de charge (%)",
+          "discharge_efficiency_pct": "Rendement de décharge (%)",
+          "planning_charge_limit_kw": "Limite de charge de planification (kW)",
+          "planning_discharge_limit_kw": "Limite de décharge de planification (kW)"
+        }
+      },
+      "core_finance_yaml": {
+        "title": "YAML expert Core Finance",
+        "description": "Modifiez uniquement les paramètres de connexion Finance affichés. Conservez la révision. Les paramètres omis restent inchangés. Aucune commande physique ni autre modification de configuration.",
+        "data": {
+          "yaml_text": "YAML limité à la connexion"
+        }
+      },
+      "core_finance_review": {
+        "title": "Vérifier la connexion Finance",
+        "description": "Vérifiez les modifications avant d’enregistrer. Ces paramètres n’enregistrent aucun compteur et ne commandent aucun équipement. Modifications : {changes}",
+        "data": {
+          "confirm": "Confirmer et enregistrer"
+        }
+      },
+      "local_yaml": {
+        "title": "Paramètres Energy ciblés",
+        "description": "Sélectionnez un groupe existant et l’éditeur. Seuls les paramètres Energy sont inclus. La sélection des sources et les actions physiques restent chez leurs propriétaires.",
+        "data": {
+          "scope": "Groupe de paramètres",
+          "editor": "Éditeur"
+        }
+      },
+      "local_yaml_document": {
+        "title": "YAML Energy ciblé",
+        "description": "Modifiez uniquement le groupe exporté. Conservez la révision et la clé du groupe. Les valeurs omises restent inchangées. Aucune commande physique.",
+        "data": {
+          "yaml_text": "YAML ciblé"
+        }
+      },
+      "local_configuration_review": {
+        "title": "Vérifier les paramètres Energy",
+        "description": "Vérifiez les modifications avant leur enregistrement groupé. Modifications : {changes}",
+        "data": {
+          "confirm": "Confirmer et enregistrer"
+        }
+      },
+      "planner_review": {
+        "title": "Vérifier la configuration du planificateur",
+        "description": "Vérifiez les modifications exactes avant d’enregistrer. Aucun paramètre n’est enregistré ni équipement commandé avant confirmation. Modifications : {changes}",
+        "data": {
+          "confirm": "Confirmer et enregistrer"
+        }
+      },
+      "planner_yaml": {
+        "title": "YAML expert de planification",
+        "description": "Choisissez un périmètre de planification existant. Seuls ses champs sont modifiables ; aucune commande matérielle n’est envoyée.",
+        "data": {
+          "scope": "Périmètre de planification"
+        }
+      },
+      "planner_yaml_document": {
+        "title": "Modifier le YAML du planificateur",
+        "description": "Modifiez uniquement le périmètre sélectionné et conservez sa révision. Les valeurs omises restent inchangées. Vérifiez avant d’enregistrer.",
+        "data": {
+          "yaml_text": "Document YAML du périmètre"
+        }
       }
     },
     "error": {
@@ -171,7 +270,11 @@
     },
     "abort": {
       "canonical_configuration_unavailable": "La configuration Energy n'est pas encore disponible. Rouvrez Configurer une fois l'environnement d'exécution prêt.",
-      "haeo_config_entry_missing": "Aucune intégration HAEO n'est installée. Installez et configurez HAEO avant de créer la connexion du planificateur Energy."
+      "haeo_config_entry_missing": "Aucune intégration HAEO n'est installée. Installez et configurez HAEO avant de créer la connexion du planificateur Energy.",
+      "stale_finance_configuration": "La connexion Finance a changé pendant la modification. Rouvrez Configurer et vérifiez les valeurs actuelles.",
+      "stale_local_configuration": "Les paramètres ont changé ou le groupe sélectionné n’est plus disponible. Rouvrez Configurer.",
+      "local_configuration_unconfirmed": "L’enregistrement ou la relecture des paramètres n’a pas pu être confirmé. Rouvrez Configurer pour vérifier les valeurs réelles.",
+      "stale_planner_configuration": "Les paramètres du planificateur ou la connexion sélectionnée ont changé. Rouvrez Configurer et vérifiez les valeurs actuelles."
     }
   },
   "title": "Robotix Energy"

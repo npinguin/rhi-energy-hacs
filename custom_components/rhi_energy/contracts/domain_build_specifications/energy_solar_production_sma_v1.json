@@ -4,7 +4,7 @@
   "publisher": "rhi_energy",
   "domain_id": "energy",
   "builder_id": "energy.solar_production.sma.v1",
-  "builder_version": "1.1.0",
+  "builder_version": "1.2.0",
   "concept": {
     "concept_id": "solar_production",
     "display_name": "Solar Production",
@@ -350,6 +350,267 @@
             ]
           }
         ]
+      },
+      {
+        "input_id": "phase_power",
+        "technical_capabilities": {
+          "any_of": [
+            "power_measurement"
+          ]
+        },
+        "allowed_source_kinds": [
+          "entity"
+        ],
+        "required": false,
+        "cardinality": "zero_or_more_per_group",
+        "integration_matches": [
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_power_l1",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40464000_0"
+              }
+            ]
+          },
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_power_l2",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40464100_0"
+              }
+            ]
+          },
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_power_l3",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40464200_0"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "input_id": "phase_current",
+        "technical_capabilities": {
+          "any_of": [
+            "current_measurement"
+          ]
+        },
+        "allowed_source_kinds": [
+          "entity"
+        ],
+        "required": false,
+        "cardinality": "zero_or_more_per_group",
+        "integration_matches": [
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_current_l1",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40465300_0"
+              }
+            ]
+          },
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_current_l2",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40465400_0"
+              }
+            ]
+          },
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_current_l3",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40465500_0"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "input_id": "phase_voltage_ln",
+        "technical_capabilities": {
+          "any_of": [
+            "voltage_measurement"
+          ]
+        },
+        "allowed_source_kinds": [
+          "entity"
+        ],
+        "required": false,
+        "cardinality": "zero_or_more_per_group",
+        "integration_matches": [
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_voltage_ln_l1",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_00464800_0"
+              }
+            ]
+          },
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_voltage_ln_l2",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_00464900_0"
+              }
+            ]
+          },
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "phase_voltage_ln_l3",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_00464A00_0"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "input_id": "solar_ac_frequency",
+        "technical_capabilities": {
+          "any_of": [
+            "frequency_measurement"
+          ]
+        },
+        "allowed_source_kinds": [
+          "entity"
+        ],
+        "required": false,
+        "cardinality": "zero_or_one_per_group",
+        "integration_matches": [
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "solar_ac_frequency",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_00465700_0"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "input_id": "solar_reactive_power",
+        "technical_capabilities": {
+          "any_of": [
+            "state_observation"
+          ]
+        },
+        "allowed_source_kinds": [
+          "entity"
+        ],
+        "required": false,
+        "cardinality": "zero_or_one_per_group",
+        "integration_matches": [
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "solar_reactive_power",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40265F00_0"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "input_id": "solar_apparent_power",
+        "technical_capabilities": {
+          "any_of": [
+            "state_observation"
+          ]
+        },
+        "allowed_source_kinds": [
+          "entity"
+        ],
+        "required": false,
+        "cardinality": "zero_or_one_per_group",
+        "integration_matches": [
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "solar_apparent_power",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6100_40666700_0"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "input_id": "inverter_grid_status",
+        "technical_capabilities": {
+          "any_of": [
+            "state_observation"
+          ]
+        },
+        "allowed_source_kinds": [
+          "entity"
+        ],
+        "required": false,
+        "cardinality": "zero_or_one_per_group",
+        "integration_matches": [
+          {
+            "integration_domain": "sma",
+            "raw_capability_id": "inverter_grid_status",
+            "source_kind": "entity",
+            "all_of": [
+              {
+                "field": "source_identity.unique_id",
+                "operator": "ends_with",
+                "value": "-6180_0846A700_0"
+              }
+            ]
+          }
+        ]
       }
     ]
   },
@@ -370,7 +631,14 @@
       "solar.ac_energy_total_kwh",
       "solar.energy_today_kwh",
       "solar.generation_meter_energy_total_kwh",
-      "solar.inverter_power_limit_kw"
+      "solar.inverter_power_limit_kw",
+      "solar.ac_frequency_hz",
+      "solar.reactive_power_var",
+      "solar.apparent_power_va",
+      "solar.grid_status",
+      "solar_phase.power_kw",
+      "solar_phase.current_a",
+      "solar_phase.voltage_ln_v"
     ],
     "possible_editable_properties": [],
     "possible_commands": []

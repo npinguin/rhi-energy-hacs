@@ -4,7 +4,7 @@
   "publisher": "rhi_energy",
   "domain_id": "energy",
   "builder_id": "energy.solar_production.huawei_solar.v1",
-  "builder_version": "1.1.0",
+  "builder_version": "1.2.0",
   "concept": {
     "concept_id": "solar_production",
     "display_name": "Solar Production",
@@ -288,7 +288,7 @@
         "integration_matches": [
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_current",
+            "raw_capability_id": "phase_current_l1",
             "source_kind": "entity",
             "all_of": [
               {
@@ -300,7 +300,7 @@
           },
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_current",
+            "raw_capability_id": "phase_current_l2",
             "source_kind": "entity",
             "all_of": [
               {
@@ -312,7 +312,7 @@
           },
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_current",
+            "raw_capability_id": "phase_current_l3",
             "source_kind": "entity",
             "all_of": [
               {
@@ -339,7 +339,7 @@
         "integration_matches": [
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_voltage_ln",
+            "raw_capability_id": "phase_voltage_ln_l1",
             "source_kind": "entity",
             "all_of": [
               {
@@ -351,7 +351,7 @@
           },
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_voltage_ln",
+            "raw_capability_id": "phase_voltage_ln_l2",
             "source_kind": "entity",
             "all_of": [
               {
@@ -363,7 +363,7 @@
           },
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_voltage_ln",
+            "raw_capability_id": "phase_voltage_ln_l3",
             "source_kind": "entity",
             "all_of": [
               {
@@ -417,7 +417,7 @@
         "integration_matches": [
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_voltage_ll",
+            "raw_capability_id": "phase_voltage_ll_l1",
             "source_kind": "entity",
             "all_of": [
               {
@@ -429,7 +429,7 @@
           },
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_voltage_ll",
+            "raw_capability_id": "phase_voltage_ll_l2",
             "source_kind": "entity",
             "all_of": [
               {
@@ -441,7 +441,7 @@
           },
           {
             "integration_domain": "huawei_solar",
-            "raw_capability_id": "phase_voltage_ll",
+            "raw_capability_id": "phase_voltage_ll_l3",
             "source_kind": "entity",
             "all_of": [
               {

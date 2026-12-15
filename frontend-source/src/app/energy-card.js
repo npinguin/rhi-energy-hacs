@@ -44,9 +44,10 @@
     return fallback;
   };
   const asNumber = (value) => {
-    // Missing values are semantically different from a measured numeric zero.
-    // Number(null), Number('') and Number(undefined) must never leak as 0 into UX.
-    if (value === undefined || value === null || value === '') return null;
+    // Only finite numeric evidence is an Energy value. JS would otherwise
+    // coerce false, whitespace, [] and [1] into credible-looking 0/1 kWh.
+    if ((typeof value !== 'number' && typeof value !== 'string')
+        || (typeof value === 'string' && !value.trim())) return null;
     const n = Number(value);
     return Number.isFinite(n) ? n : null;
   };
@@ -183,7 +184,7 @@
     }
     // Read domain-owned native HA evidence only; never reconstruct aggregate semantics.
     nativePlanningTotals(horizonId = 'D0') {
-      return readNativeEnergyPlanningTotals(this.hass, horizonId);
+      return readNativeEnergyPlanningTotals(this.hass, horizonId, this.canonicalIndex);
     }
     nativePlanningHorizon(horizonId = 'D0', variant = 'effective') {
       const horizon=String(horizonId || '').toUpperCase();
@@ -194,7 +195,8 @@
       const contract=variant==='baseline'
         ? 'RHI_ENERGY_BASELINE_PLANNING_HORIZON_V1'
         : 'RHI_ENERGY_PLANNING_HORIZON_V1';
-      const matches=Object.values(this.hass?.states || {}).filter(state=>
+      const states=this.canonicalIndex?.nativeStateRefs?.values() || Object.values(this.hass?.states || {});
+      const matches=[...states].filter(state=>
         state?.attributes?.canonical_contract === contract &&
         state?.attributes?.canonical_source === 'rhi_energy.runtime' &&
         state?.attributes?.horizon_id === horizon &&
@@ -219,33 +221,20 @@
     }
 
     nativeMetric(metricKey = '') {
-      return readNativeEnergyMetric(this.hass, metricKey);
+      return readNativeEnergyMetric(this.hass, metricKey, this.canonicalIndex);
     }
     rawState(entityId) { return this.hass?.states?.[entityId] || null; }
     subscriptionEntityIds(surfaces = []) {
-      const registryEntity = String(this.visualRegistry()?.entityId || '');
       const canonicalIds = this.canonicalIndex?.hasCanonicalTruth?.()
         ? (surfaces.length ? this.canonicalIndex.entityIdsForSurfaces(surfaces) : this.canonicalIndex.entityIds())
         : [];
-      // Native Energy metric sensors are not canonical property rows; subscribe
-      // explicitly so D0/D1 planning and financial states refresh on HA updates.
-      const nativeMetrics = Object.entries(this.hass?.states || {})
-        .filter(([,state])=>String(state?.attributes?.canonical_source || '') === 'rhi_energy.runtime'
-          && (!!String(state?.attributes?.metric_key || '').trim() ||
-            ['RHI_ENERGY_PLANNING_HORIZON_V1','RHI_ENERGY_BASELINE_PLANNING_HORIZON_V1']
-              .includes(state?.attributes?.canonical_contract)))
-        .map(([entityId])=>entityId);
       const objectIds=this.canonicalIndex?.objectEntityIds?.() || [];
-      const planningConfigIds=Object.entries(this.hass?.states || {})
-        .filter(([id,state])=>id.startsWith('select.') &&
-          ['RHI_ENERGY_PLANNER_PROVIDER_CATALOG_V1','RHI_ENERGY_PLANNING_RESOLUTION_V1']
-            .includes(state?.attributes?.canonical_contract) &&
-          state?.attributes?.write_authority==='rhi_energy.config_entry.options')
-        .map(([id])=>id);
-      const commandIds=Object.entries(this.hass?.states || {})
-        .filter(([,state])=>state?.attributes?.canonical_contract === 'RHI_ENERGY_CANONICAL_COMMAND_V1')
-        .map(([id])=>id);
-      return [...new Set([...canonicalIds, ...objectIds, ...nativeMetrics, ...commandIds, ...planningConfigIds, registryEntity].filter(Boolean))];
+      // Reuse the canonical index's subscription references. The no-index
+      // runtime path (e.g. isolated reader) uses the exact same predicate.
+      const nativeIds=this.canonicalIndex?.nativeEntityIds?.() ||
+        Object.entries(this.hass?.states || {}).filter(([id,state])=>
+          isNativeEnergySubscription(id,state)).map(([id])=>id);
+      return [...new Set([...canonicalIds,...objectIds,...nativeIds])];
     }
     entitySignature(entityIds = []) {
       return (entityIds || []).map(id => {
@@ -439,9 +428,19 @@
       const requested=String(period || '').toLowerCase();
       const result=selectEnergyValue(this.canonicalProduct(),requested);
       const amount=result.available === true ? result.net_financial_result_eur : null;
+      const producer=result.available === true ? objectFrom(result.value) : {};
+      const component=key=>typeof producer[key] === 'number' && Number.isFinite(producer[key])
+        ? producer[key] : null;
       return Object.freeze({
         available:result.available === true,period_id:requested,
-        value:Object.freeze({net_financial_result_eur:amount}),
+        value:Object.freeze({
+          available:result.available === true,
+          net_financial_result_eur:amount,
+          import_cost_eur:component('import_cost_eur'),
+          export_revenue_eur:component('export_revenue_eur'),
+          net_energy_cost_eur:component('net_energy_cost_eur'),
+          actual_complete:result.actual_complete === true,
+        }),
         net_financial_result_eur:amount,
         net_financial_result:result.net_financial_result,
         quality:result.quality,actual_complete:result.actual_complete,
@@ -1227,6 +1226,7 @@
       this.detailOpen = {};
       this.selectedStrategyProfileId = interaction.selectedStrategyProfileId || '';
       this.strategyEditProfileId = '';
+      this._financeEditor = null;
       this.selectedOutlookHorizonId = interaction.selectedOutlookHorizonId || 'D0';
       this.selectedPlanningHorizonId = interaction.selectedPlanningHorizonId || 'D0';
       this.selectedMeteringHorizonId = interaction.selectedMeteringHorizonId || 'D0';
@@ -1256,6 +1256,11 @@
       this.energyVisualPickerAssetId = '';
       this.energyVisualPickerDraftRef = '';
       this.energyVisualPickerBrand = 'all';
+      this._coreFinanceAvailable = false;
+      this._coreFinanceInstalled = false;
+      this._coreFinanceWatchArmed = false;
+      this._coreContextsSignature = '';
+      this._coreContextWatchArmed = false;
     }
     restoreView() {
       try {
@@ -1299,25 +1304,459 @@
       } catch (_) {}
     }
     setConfig(config) { this.config = config || {}; }
+    trySelectStrategyProfile(nextProfileId) {
+      const target=String(nextProfileId||'');
+      if (target===String(this.selectedStrategyProfileId||'')) return true;
+      // An in-flight native write is not a local draft; it must be confirmed
+      // or rejected by the producer before changing its editing context.
+      if (Object.values(this.writeFeedback||{}).some(result=>
+        ['pending','verifying'].includes(String(result?.state||'')))) return false;
+      if (Object.keys(this.editDrafts||{}).length) {
+        // Native HA choice, not a second browser profile store. "Cancel"
+        // retains exact drafts; "Discard" is the only destructive path.
+        if (typeof window.confirm!=='function'
+            || !window.confirm('Discard unsaved Energy setting changes and switch profile?'))
+          return false;
+        this.editDrafts={};
+        this.strategyEditProfileId='';
+      }
+      this.selectedStrategyProfileId=target;
+      this.persistInteractionContext();
+      this._forceRender=true;
+      this.render();
+      return true;
+    }
+    coreFinanceAvailable() {
+      // Reuse the installed Core Finance component; it reads its own scoped
+      // public service, currency, tariffs, ledger, access and history.
+      return typeof customElements !== 'undefined'
+        && !!customElements.get('rhi-finance-card')
+        && !!this._hass?.services?.rhi_finance?.get_period
+        && !!this._hass?.services?.rhi_finance?.get_reporting_settings;
+    }
+    coreFinanceInstalled() {
+      // Core may be loading (or its frontend resource might be missing) after
+      // its HA integration was installed. Do not promote Energy's old monetary
+      // UI to an independent authority during that transient gap.
+      const configured=this._hass?.config?.components;
+      return (Array.isArray(configured) && configured.includes('rhi_finance'))
+        || !!this._hass?.services?.rhi_finance;
+    }
+    async startEnergyOptionsFlow(hass, step, localIds=null) {
+      // HA owns authorization, flow lifecycle and the one Config Entry write.
+      // No custom configuration endpoint or client-side persisted settings.
+      const root='config/config_entries/options/flow';
+      const entries=await hass.callApi('GET','config/config_entries/entry?domain=rhi_energy');
+      const matches=Array.isArray(entries)?entries.filter(row=>row.domain==='rhi_energy' && row.state==='loaded'):[];
+      if(matches.length!==1 || typeof matches[0].entry_id!=='string') throw Error('entry_unavailable');
+      let id;
+      try {
+        let flow=await hass.callApi('POST',root,{handler:matches[0].entry_id});
+        id=flow?.flow_id;
+        if(typeof id!=='string'||!id||flow.type!=='menu'||flow.step_id!=='init') throw Error('flow_unavailable');
+        const path=root+'/'+encodeURIComponent(id);
+        if(step==='local_yaml') {
+          flow=await hass.callApi('POST',path,{next_step_id:'local_yaml'});
+          if(flow?.flow_id!==id||flow.type!=='form'||flow.step_id!=='local_yaml') throw Error('flow_unavailable');
+          const scopes=JSON.parse(flow.description_placeholders?.scopes||'null');
+          if(!scopes||typeof scopes!=='object'||Array.isArray(scopes)||!Object.keys(scopes).length) throw Error('scope_unavailable');
+          if(Object.entries(scopes).some(([key,scope])=>!key||!scope?.fields||
+            typeof scope.fields!=='object'||Array.isArray(scope.fields)||!Object.keys(scope.fields).length||
+            Object.values(scope.fields).some(pid=>typeof pid!=='string'||!pid))) throw Error('scope_unavailable');
+          const opened={id,path,entryId:matches[0].entry_id,scopes};
+          if(localIds===null) return opened;
+          const candidates=Object.entries(scopes).filter(([,scope])=>
+            Array.isArray(localIds)&&localIds.length&&localIds.every(pid=>Object.values(scope.fields).includes(pid)));
+          if(candidates.length!==1) throw Error('scope_unavailable');
+          return await this.selectLocalConfigurationScope(hass,opened,candidates[0][0],'form');
+        }
+        flow=await hass.callApi('POST',path,{next_step_id:'planner'});
+        if(flow?.flow_id!==id||flow.type!=='menu'||flow.step_id!=='planner') throw Error('flow_unavailable');
+        flow=await hass.callApi('POST',path,{next_step_id:step});
+        if(flow?.flow_id!==id||flow.type!=='form'||flow.step_id!==step) {
+          throw Error(flow?.flow_id===id&&flow.type==='abort'&&flow.reason==='haeo_config_entry_missing'
+            ?'haeo_config_entry_missing':'flow_unavailable');
+        }
+        const data=step==='planner_yaml'?{scopes:this.plannerYamlScopes(flow)}:
+          this.isPlannerEditorStep(step)?this.plannerEditorMetadata(flow):{values:this.financeFormValues(flow,step)};
+        return {id,path,entryId:matches[0].entry_id,...data};
+      } catch(error) {
+        if(typeof id==='string'&&id) await this.cancelFinanceOptionsFlow(hass,root+'/'+encodeURIComponent(id));
+        throw error;
+      }
+    }
+    async selectLocalConfigurationScope(hass,opened,scopeKey,editor) {
+      if(!Object.hasOwn(opened.scopes||{},scopeKey)||!['form','yaml'].includes(editor)) throw Error('scope_unavailable');
+      const scope=opened.scopes[scopeKey];
+      const flow=await hass.callApi('POST',opened.path,{scope:scopeKey,editor});
+      const expectedStep=editor==='yaml'?'local_yaml_document':scopeKey.startsWith('battery:')?'battery_capability':scopeKey;
+      if(flow?.flow_id!==opened.id||flow.type!=='form'||flow.step_id!==expectedStep) throw Error('scope_unavailable');
+      const values=editor==='yaml'?this.financeFormValues(flow,expectedStep):
+        JSON.parse(flow.description_placeholders?.current_values||'null');
+      if(!values||typeof values!=='object'||Array.isArray(values)||
+        (editor==='form'&&(Object.keys(values).length!==Object.keys(scope.fields).length||
+          Object.keys(scope.fields).some(key=>!Object.hasOwn(values,key))))) throw Error('scope_unavailable');
+      return {...opened,scopeKey,fields:scope.fields,values};
+    }
+    isPlannerEditorStep(step) {
+      return ['planner_selection','core_planning_publication','emhass','haeo','akkudoktor_eos'].includes(step);
+    }
+    plannerEditorMetadata(flow) {
+      const metadata=JSON.parse(flow.description_placeholders?.editor||'null');
+      const values=metadata?.values,fields=metadata?.fields;
+      if(!values||typeof values!=='object'||Array.isArray(values)||!fields||typeof fields!=='object'||
+          Array.isArray(fields)||!Object.keys(fields).length||Object.keys(values).length!==Object.keys(fields).length)
+        throw Error('form_unavailable');
+      for(const [key,field] of Object.entries(fields)) {
+        if(!/^[a-z][a-z0-9_]*$/.test(key)||!Object.hasOwn(values,key)||!field||
+          !['boolean','text','integer','select'].includes(field.kind)) throw Error('form_unavailable');
+        const value=values[key];
+        if(field.kind==='boolean'?typeof value!=='boolean':
+          field.kind==='integer'?!Number.isInteger(value):typeof value!=='string') throw Error('form_unavailable');
+        if(field.kind==='integer'&&(!Number.isInteger(field.min)||!Number.isInteger(field.max)||field.min>field.max))
+          throw Error('form_unavailable');
+        if(field.kind==='select'&&(!Array.isArray(field.choices)||!field.choices.length||
+          field.choices.some(row=>!row||typeof row.value!=='string'||!row.value||typeof row.label!=='string')||
+          new Set(field.choices.map(row=>row.value)).size!==field.choices.length)) throw Error('form_unavailable');
+      }
+      return {values,editorFields:fields};
+    }
+    plannerYamlScopes(flow) {
+      const scopes=JSON.parse(flow.description_placeholders?.scopes||'null');
+      if(!scopes||typeof scopes!=='object'||Array.isArray(scopes)||!Object.keys(scopes).length||
+        Object.entries(scopes).some(([key,row])=>!this.isPlannerEditorStep(key)||typeof row?.label!=='string'||
+          !Array.isArray(row.fields)||!row.fields.length||new Set(row.fields).size!==row.fields.length||
+          row.fields.some(field=>typeof field!=='string'||!/^[a-z][a-z0-9_]*$/.test(field))))
+        throw Error('scope_unavailable');
+      return scopes;
+    }
+    async selectPlannerYamlScope(hass,opened,scopeKey) {
+      if(!Object.hasOwn(opened.scopes||{},scopeKey)) throw Error('scope_unavailable');
+      const flow=await hass.callApi('POST',opened.path,{scope:scopeKey});
+      if(flow?.flow_id!==opened.id||flow.type!=='form'||flow.step_id!=='planner_yaml_document'||
+        flow.description_placeholders?.scope!==scopeKey) throw Error('scope_unavailable');
+      const metadata=this.plannerEditorMetadata(flow),keys=Object.keys(metadata.editorFields);
+      const fields=opened.scopes[scopeKey].fields;
+      if(keys.length!==fields.length||fields.some(key=>!Object.hasOwn(metadata.editorFields,key))) throw Error('scope_changed');
+      return {scopeKey,originalValues:metadata.values,editorFields:metadata.editorFields,
+        values:this.financeFormValues(flow,'planner_yaml_document')};
+    }
+    financeFormValues(flow,step) {
+      const fields=['core_finance_yaml','local_yaml_document','planner_yaml_document'].includes(step)?['yaml_text']:[
+        'core_finance_forecast_publication','core_finance_optimizer_tariffs','core_finance_forecast_site_id'];
+      if(!Array.isArray(flow.data_schema)||flow.data_schema.length!==fields.length) throw Error('form_unavailable');
+      const values={};
+      for(const field of fields) {
+        const rows=flow.data_schema.filter(row=>row.name===field);
+        if(rows.length!==1) throw Error('form_unavailable');
+        const value=rows[0].default;
+        if(typeof value!==(field.endsWith('_publication')||field.endsWith('_tariffs')?'boolean':'string')) throw Error('form_unavailable');
+        values[field]=value;
+      }
+      return values;
+    }
+    async cancelFinanceOptionsFlow(hass,path) {
+      if(!path) return;
+      try { await hass.callApi('DELETE',path); } catch { /* an already-finished flow has no write to cancel */ }
+    }
+    financeEditorCurrent(session) {
+      return this._financeEditor===session && this._hass?.user?.is_admin===true
+        && this._hass?.user?.id===session.userId
+        && this._hass?.connection===session.connection;
+    }
+    async openFinanceEditor(step) {
+      const hass=this._hass;
+      if(hass?.user?.is_admin!==true||typeof hass.callApi!=='function'||this._financeEditor) return;
+      if(!['core_finance_forecast','core_finance_yaml','local_yaml','planner_yaml'].includes(step)&&!this.isPlannerEditorStep(step)) return;
+      const session={hass,connection:hass.connection,userId:hass.user.id,step,stage:'loading',busy:true,draft:{},changes:null};
+      this._financeEditor=session;
+      this.render();
+      try {
+        const opened=await this.startEnergyOptionsFlow(hass,step);
+        if(!this.financeEditorCurrent(session)) {
+          await this.cancelFinanceOptionsFlow(hass,opened.path);
+          return;
+        }
+        Object.assign(session,opened,['local_yaml','planner_yaml'].includes(step)
+          ?{selectedScope:'',stage:'scope'}:{draft:{...opened.values},stage:'edit'});
+      } catch(error) {
+        if(this.financeEditorCurrent(session)) {
+          session.stage='error';
+          session.errorReason=error?.message==='haeo_config_entry_missing'?'haeo_config_entry_missing':null;
+        }
+      } finally {
+        session.busy=false;
+        if(this.financeEditorCurrent(session)) this.render();
+      }
+    }
+    async closeFinanceEditor() {
+      const session=this._financeEditor;
+      if(!session) return;
+      this._financeEditor=null;
+      if(this.isConnected) this.render();
+      await this.cancelFinanceOptionsFlow(session.hass,session.path);
+    }
+    async advanceFinanceEditor(confirm=false) {
+      const session=this._financeEditor;
+      if(!session||session.busy||!this.financeEditorCurrent(session)) return;
+      const local=session.step==='local_yaml';
+      const plannerYaml=session.step==='planner_yaml';
+      const planner=plannerYaml||this.isPlannerEditorStep(session.step);
+      const selecting=(local||plannerYaml)&&session.stage==='scope'&&!confirm;
+      if(selecting&&!Object.hasOwn(session.scopes||{},session.selectedScope)) return;
+      if(!selecting&&(confirm?session.stage!=='review':session.stage!=='edit')) return;
+      session.busy=true;
+      session.invalid=false;
+      this.render();
+      try {
+        if(selecting) {
+          const selected=plannerYaml?await this.selectPlannerYamlScope(session.hass,session,session.selectedScope):
+            await this.selectLocalConfigurationScope(session.hass,session,session.selectedScope,'yaml');
+          if(!this.financeEditorCurrent(session)) return;
+          Object.assign(session,selected,{draft:{...selected.values},stage:'edit'});
+          return;
+        }
+        const flow=await session.hass.callApi('POST',session.path,confirm?{confirm:true}:{...session.draft});
+        if(!this.financeEditorCurrent(session)) return;
+        if(!confirm) {
+          if(flow?.flow_id!==session.id) throw Error('flow_changed');
+          if(flow.type==='form'&&flow.step_id===(local?'local_yaml_document':plannerYaml?'planner_yaml_document':session.step)&&Object.keys(flow.errors||{}).length) {
+            session.invalid=true;
+            return;
+          }
+          if(flow.type!=='form'||flow.step_id!==(local?'local_configuration_review':planner?'planner_review':'core_finance_review')) throw Error('review_unavailable');
+          const changes=JSON.parse(flow.description_placeholders?.changes||'null');
+          if(!changes||typeof changes!=='object'||Array.isArray(changes)) throw Error('review_unavailable');
+          const allowed=local?Object.keys(session.fields):planner?Object.keys(session.editorFields):
+            ['core_finance_forecast_publication','core_finance_optimizer_tariffs','core_finance_forecast_site_id'];
+          if(Object.entries(changes).some(([key,row])=>!allowed.includes(key)||!row||
+              !Object.hasOwn(row,'before')||!Object.hasOwn(row,'after'))) throw Error('review_unavailable');
+          session.changes=changes;
+          session.stage='review';
+          return;
+        }
+        if(flow?.type!=='create_entry') throw Error('save_unconfirmed');
+        session.path=null; // native flow completed; reopen exact same scope for readback
+        let current=await this.startEnergyOptionsFlow(session.hass,local?'local_yaml':plannerYaml?session.scopeKey:planner?session.step:'core_finance_forecast');
+        const readbackPath=current.path;
+        try {
+          if(current.entryId!==session.entryId) throw Error('entry_changed');
+          if(local) {
+            const fields=current.scopes?.[session.scopeKey]?.fields;
+            if(!fields||Object.keys(fields).length!==Object.keys(session.fields).length||
+              Object.entries(session.fields).some(([key,pid])=>fields[key]!==pid)) throw Error('scope_changed');
+            if(!this.financeEditorCurrent(session)) return;
+            current=await this.selectLocalConfigurationScope(session.hass,current,session.scopeKey,'form');
+          }
+        } finally { await this.cancelFinanceOptionsFlow(session.hass,readbackPath); }
+        if(!this.financeEditorCurrent(session)) return;
+        const expected=planner?{...(plannerYaml?session.originalValues:session.values),...Object.fromEntries(
+          Object.entries(session.changes).map(([key,row])=>[key,row.after]))}:null;
+        const confirmed=planner?Object.keys(current.values).length===Object.keys(expected).length&&
+          Object.entries(expected).every(([key,value])=>Object.hasOwn(current.values,key)&&current.values[key]===value):
+          Object.entries(session.changes).every(([key,row])=>current.values[key]===row.after);
+        session.values=current.values;
+        if(planner) session.editorFields=current.editorFields;
+        session.stage=confirmed?'saved':'unconfirmed';
+      } catch {
+        if(this.financeEditorCurrent(session)) session.stage=confirm?'unconfirmed':'error';
+      } finally {
+        session.busy=false;
+        if(this.financeEditorCurrent(session)) this.render();
+      }
+    }
+    financeHandoffSettings() {
+      if(this._hass?.user?.is_admin!==true||typeof this._hass.callApi!=='function') return '';
+      const t=(key,fallback)=>escapeHtml(rhiEnergyT(this._hass,'finance.handoff.'+key,{},fallback));
+      const labels={
+        core_finance_forecast_publication:t('forecast','Publish energy forecast to Finance'),
+        core_finance_optimizer_tariffs:t('tariffs','Use Finance tariffs in both planners'),
+        core_finance_forecast_site_id:t('site','Core Finance site ID'),
+        yaml_text:t('yaml','Scoped YAML'),
+        planner_provider:t('planner_provider','Requested planner'),
+        core_planning_activity_publication:t('planning_publication','Publish activities to Core Planning'),
+        url:t('endpoint','Service URL'),
+        timeout_seconds:t('timeout','Request timeout (seconds)'),
+        protocol:t('protocol','API protocol'),
+        config_entry_id:t('haeo_entry','HAEO integration')
+      };
+      const plannerTitles={
+        planner_selection:t('active_planner','Active planner'),
+        core_planning_publication:t('planning_connection','Core Planning publication'),
+        emhass:t('emhass_connection','EMHASS connection'),
+        haeo:t('haeo_connection','HAEO connection'),
+        akkudoktor_eos:t('eos_connection','Akkudoktor EOS connection'),
+        planner_yaml:t('planner_yaml','Planning Expert YAML')
+      };
+      const session=this._financeEditor;
+      const local=session?.step==='local_yaml';
+      const plannerYaml=session?.step==='planner_yaml';
+      const planner=plannerYaml||this.isPlannerEditorStep(session?.step);
+      const labelFor=key=>labels[key]||escapeHtml(human(key));
+      const button=(action,label,primary=false)=>`<button type="button" class="${primary?'strategySaveAction':'strategyTextAction'}" data-finance-editor-action="${action}"${session?.busy?' disabled':''}>${label}</button>`;
+      const display=(value,key)=>value===true?t('on','Enabled'):value===false?t('off','Disabled'):
+        escapeHtml(session?.editorFields?.[key]?.choices?.find(row=>row.value===value)?.label??value??'');
+      let body='';
+      if(!session) {
+        body=`<div class="strategySetActions">${button('open',t('edit','Edit connection'))}${button('yaml',t('yaml','Scoped YAML'))}</div>`;
+      } else if(this.financeEditorCurrent(session)) {
+        const cancel=button('close',t('close','Close'));
+        if(session.stage==='loading') body=`<p>${t('loading','Reading current configuration…')}</p>`;
+        else if(session.stage==='scope') {
+          const options=Object.entries(session.scopes).map(([key,row])=>`<option value="${escapeHtml(key)}"${session.selectedScope===key?' selected':''}>${plannerYaml?plannerTitles[key]||escapeHtml(row.label||key):escapeHtml(row.label||key)}</option>`).join('');
+          body=`<label class="strategyTableRow"><span>${t('scope','Configuration scope')}</span><select data-finance-editor-field="scope"><option value="">${t('choose_scope','Choose scope')}</option>${options}</select></label><div class="strategySetActions">${cancel}${button('review',t('open_scope','Open editor'),true)}</div>`;
+        }
+        else if(session.stage==='edit') {
+          const fields=Object.entries(session.draft).map(([key,value])=>{
+            const field=session.editorFields?.[key];
+            const attr=`data-finance-editor-field="${escapeHtml(key)}"`;
+            let control;
+            if(field?.kind==='select') {
+              const known=field.choices.some(row=>row.value===value);
+              const initial=known?'':`<option value="${escapeHtml(value)}" selected disabled>${value?escapeHtml(value):t('choose_scope','Choose scope')}</option>`;
+              control=`<select ${attr}>${initial}${field.choices.map(row=>`<option value="${escapeHtml(row.value)}"${row.value===value?' selected':''}>${escapeHtml(row.label)}</option>`).join('')}</select>`;
+            } else if(field?.kind==='integer') {
+              control=`<input type="number" step="1" min="${field.min}" max="${field.max}" ${attr} value="${escapeHtml(value??'')}">`;
+            } else if(typeof value==='boolean') {
+              control=`<input type="checkbox" ${attr}${value?' checked':''}>`;
+            } else if(key==='yaml_text') {
+              control=`<textarea rows="7" ${attr}>${escapeHtml(value)}</textarea>`;
+            } else control=`<input type="text" ${attr} value="${escapeHtml(value)}">`;
+            return `<label class="strategyTableRow"><span>${labelFor(key)}</span>${control}</label>`;
+          }).join('');
+          body=`${fields}${session.invalid?`<p role="alert">${(local||plannerYaml)?t('local_invalid','Invalid YAML. Check the scope, revision and values.'):planner?t('planner_invalid','Invalid or unsupported planner configuration. Check the selected values.'):t('invalid','Invalid settings. Check the site ID and scope.')}</p>`:''}<div class="strategySetActions">${cancel}${button('review',t('review','Review changes'),true)}</div>`;
+        } else if(session.stage==='review') {
+          const changes=Object.entries(session.changes).map(([key,row])=>`<div class="strategyTableRow"><span>${labelFor(key)}</span><b>${display(row.before,key)} → ${display(row.after,key)}</b></div>`).join('');
+          body=`${changes||`<p>${t('unchanged','No changes')}</p>`}<div class="strategySetActions">${cancel}${button('save',t('save','Confirm and save'),true)}</div>`;
+        } else if(session.stage==='saved') {
+          body=`<p role="status">${t('saved','Saved configuration confirmed. Runtime reload is independent.')}</p>${Object.entries(session.values).map(([key,value])=>`<div class="strategyTableRow"><span>${labelFor(key)}</span><b>${display(value,key)}</b></div>`).join('')}${cancel}`;
+        } else body=`<p role="alert">${session.stage==='unconfirmed'?t('unconfirmed','Save or readback could not be confirmed. Reopen to check actual settings.'):session.errorReason==='haeo_config_entry_missing'?t('haeo_missing','Install and configure HAEO in Home Assistant first.'):t('failed','Configuration could not be opened or reviewed. Reopen the current scope.')}</p>${cancel}`;
+      }
+      const localPanel=content=>`<section class="panel strategyTablePanel"><h2>${t('local_title','Energy Expert YAML')}</h2><p>${t('local_description','Edit one existing Energy configuration scope using the native Home Assistant review and save.')}</p>${content}</section>`;
+      const plannerPanel=content=>`<section class="panel strategyTablePanel"><h2>${planner?plannerTitles[session.step]:t('planner_title','Planning connections')}</h2><p>${t('planner_description','Configure the existing planner and read-only connections. Configuration does not grant execution authority.')}</p>${content}</section>`;
+      if(local) return localPanel(body);
+      if(planner) return plannerPanel(body);
+      return `<section class="panel strategyTablePanel energyFinanceHandoff"><h2>${t('title','Core Finance connection')}</h2><p>${t('description','Energy owns the forecast handoff; Finance owns prices and financial results. These settings use the native Home Assistant configuration.')}</p>${body}</section>`
+        +(!session?plannerPanel(`<div class="strategySetActions">${Object.entries(plannerTitles).map(([step,label])=>button(step,label)).join('')}</div>`)+localPanel(`<div class="strategySetActions">${button('local-yaml',t('local_open','Edit YAML'))}</div>`):'');
+    }
+    coreProductStatus(domain, cardName, requiredServices) {
+      // Same native service/card contracts consumed by Basic, scoped to
+      // owner=energy; a missing Core product remains optional and independent.
+      const services=this._hass?.services?.[domain];
+      const installed=(Array.isArray(this._hass?.config?.components)
+        && this._hass.config.components.includes(domain)) || !!services;
+      const ready=installed
+        && (requiredServices||[]).every(name=>!!services?.[name])
+        && typeof customElements !== 'undefined'
+        && !!customElements.get(cardName);
+      return {installed:!!installed,ready:!!ready};
+    }
+    coreContextsSignature() {
+      const planning=this.coreProductStatus('rhi_planning',
+        'rhi-planning-overview-card',['get_overview']);
+      const notifications=this.coreProductStatus('rhi_notifications',
+        'rhi-notifications-card',['get_incidents','get_events']);
+      return [planning.installed,planning.ready,notifications.installed,notifications.ready].join('|');
+    }
+    corePlanningSection() {
+      const status=this.coreProductStatus('rhi_planning',
+        'rhi-planning-overview-card',['get_overview']);
+      if (!status.installed) return '';
+      const t=key=>escapeHtml(rhiEnergyT(this._hass,'core.planning.'+key));
+      return `<section class="panel wide energyCorePlanning"><h2>${t('title')}</h2><p>${t(status.ready?'ready':'wait')}</p>${status.ready?'<rhi-planning-overview-card data-core-planning></rhi-planning-overview-card>':''}</section>`;
+    }
+    coreNotificationsSection() {
+      const status=this.coreProductStatus('rhi_notifications',
+        'rhi-notifications-card',['get_incidents','get_events']);
+      if (!status.installed) return '';
+      const t=key=>escapeHtml(rhiEnergyT(this._hass,'core.notifications.'+key));
+      return `<section class="panel wide energyCoreNotifications"><h2>${t('title')}</h2><p>${t(status.ready?'ready':'wait')}</p>${status.ready?'<rhi-notifications-card data-core-notifications></rhi-notifications-card>':''}</section>`;
+    }
+    mountCoreContextCards() {
+      if (!this._hass) return;
+      const sources=[
+        {domain:'rhi_planning',tag:'rhi-planning-overview-card',
+          services:['get_overview'],attribute:'data-core-planning',
+          config:{type:'custom:rhi-planning-overview-card',
+            embedded:true,read_only:true,owner:'energy'}},
+        {domain:'rhi_notifications',tag:'rhi-notifications-card',
+          services:['get_incidents','get_events'],attribute:'data-core-notifications',
+          config:{type:'custom:rhi-notifications-card',
+            embedded:true,read_only:true,owner:'energy'}}
+      ];
+      for (const source of sources) {
+        if (!this.coreProductStatus(source.domain,source.tag,source.services).ready) continue;
+        const element=this.shadowRoot?.querySelector(
+          source.tag+'['+source.attribute+']');
+        if (!element || typeof element.setConfig !== 'function') continue;
+        if (element._energyCoreContextConfigured !== true) {
+          element.setConfig(source.config);
+          element._energyCoreContextConfigured=true;
+        }
+        element.hass=this._hass;
+      }
+    }
+    mountCoreFinanceCard() {
+      const element = this.shadowRoot?.querySelector('rhi-finance-card[data-core-finance-value]');
+      if (!element || !this.coreFinanceAvailable() || !this._hass) return;
+      if (element._energyFinanceConfigured !== true) {
+        if (typeof element.setConfig !== 'function') return;
+        element.setConfig({
+          type:'custom:rhi-finance-card', owner:'energy',
+          embedded:true, read_only:true
+        });
+        element._energyFinanceConfigured = true;
+      }
+      // Do not duplicate Core's API, state, rates or reporting settings.
+      element.hass = this._hass;
+    }
     set hass(hass) {
       const previous = this._hass;
+      const wasCoreFinanceAvailable = this._coreFinanceAvailable;
+      const wasCoreFinanceInstalled = this._coreFinanceInstalled;
+      const wasCoreContextsSignature = this._coreContextsSignature;
       this._hass = hass;
+      if(this._financeEditor&&!this.financeEditorCurrent(this._financeEditor)) {
+        const session=this._financeEditor;
+        this._financeEditor=null;
+        this.cancelFinanceOptionsFlow(session.hass,session.path);
+        this._forceRender=true;
+      }
+      const coreContextsSignature = this.coreContextsSignature();
+      const contextsChanged = wasCoreContextsSignature !== coreContextsSignature;
+      this._coreContextsSignature = coreContextsSignature;
+      const coreFinanceInstalled = this.coreFinanceInstalled();
+      const coreFinanceAvailable = coreFinanceInstalled && this.coreFinanceAvailable();
+      const financeChanged = wasCoreFinanceAvailable !== coreFinanceAvailable
+        || wasCoreFinanceInstalled !== coreFinanceInstalled;
+      this._coreFinanceAvailable = coreFinanceAvailable;
+      this._coreFinanceInstalled = coreFinanceInstalled;
+      if (financeChanged || contextsChanged) this._forceRender = true;
+      if (coreFinanceAvailable) this.mountCoreFinanceCard();
+      this.mountCoreContextCards();
       rhiEnergySetLocaleFromHass(hass);
 
       let canonicalChanged = null;
       if (!this._canonicalIndex) this._canonicalIndex = createEnergyCanonicalPropertyIndex(hass);
       else canonicalChanged = this._canonicalIndex.refresh(hass);
 
-      // Direct canonical property revisions own normal telemetry invalidation.
-      // Aggregate capability contracts must not dirty canonical property surfaces.
-      if (previous && this.canonicalRuntimeActive() && canonicalChanged) {
+      // A removed/ambiguous/reclassified publisher invalidates the previous
+      // surface even if it is absent from the new index. Native plan, period,
+      // command and configuration updates must also reach readback/render.
+      const nativeOrStructureChanged=!!canonicalChanged &&
+        (this._canonicalIndex.structureChanged || this._canonicalIndex.nativeChanged);
+      const localeChanged=!!previous && rhiEnergyLocale(previous)!==rhiEnergyLocale(hass);
+      if (nativeOrStructureChanged || localeChanged) this._forceRender=true;
+
+      // Ordinary property telemetry remains scoped to the visible surface.
+      // Retired aggregate capability contracts never trigger this path.
+      if (previous && this.canonicalRuntimeActive() && canonicalChanged && !nativeOrStructureChanged) {
         const relevant = new Set(this.relevantEntityIds());
         const affected = this._canonicalIndex.affectedComponents(canonicalChanged)
           .filter(item => relevant.has(item.entity_id));
-        const localeChanged = rhiEnergyLocale(previous) !== rhiEnergyLocale(hass);
-        if (!affected.length && !localeChanged && !this._forceRender) return;
+        if (!affected.length && !localeChanged && !this._forceRender && !financeChanged && !contextsChanged) return;
 
-        if (!localeChanged && !this._forceRender && affected.length) {
+        if (!localeChanged && !this._forceRender && !financeChanged && !contextsChanged && affected.length) {
           const visible = affected.filter(item => this.isCanonicalSurfaceVisible(item.surface));
           if (!visible.length) {
             affected.forEach(item => this._deferredCanonicalSurfaces.add(item.surface));
@@ -1335,6 +1774,30 @@
     }
     connectedCallback() {
       this.scheduleRender(true);
+      if (!this._coreFinanceWatchArmed && typeof customElements !== 'undefined') {
+        this._coreFinanceWatchArmed = true;
+        if (!customElements.get('rhi-finance-card')) {
+          customElements.whenDefined('rhi-finance-card').then(() => {
+            if (this.isConnected && this._hass?.services?.rhi_finance?.get_period) {
+              this._forceRender = true;
+              this.scheduleRender(true);
+            }
+          });
+        }
+      }
+      if (!this._coreContextWatchArmed && typeof customElements !== 'undefined') {
+        this._coreContextWatchArmed = true;
+        for (const name of ['rhi-planning-overview-card','rhi-notifications-card']) {
+          if (!customElements.get(name)) {
+            customElements.whenDefined(name).then(() => {
+              if (this.isConnected && this._hass) {
+                this._forceRender = true;
+                this.scheduleRender(true);
+              }
+            });
+          }
+        }
+      }
       if (this._powerFlowWatchArmed) return;
       this._powerFlowWatchArmed = true;
       if (typeof customElements !== 'undefined' && !customElements.get('power-flow-card-plus')) {
@@ -1348,6 +1811,11 @@
       }, 1500);
     }
     disconnectedCallback() {
+      if(this._financeEditor) {
+        const session=this._financeEditor;
+        this._financeEditor=null;
+        this.cancelFinanceOptionsFlow(session.hass,session.path);
+      }
       if (this._renderTimer) clearTimeout(this._renderTimer);
       if (this._powerFlowProbeTimer) clearTimeout(this._powerFlowProbeTimer);
       this._renderTimer = null;
@@ -1515,6 +1983,18 @@
       })}</div>`;
     }
     onClick(event) {
+      const financeAction=event.target.closest('[data-finance-editor-action]');
+      if(financeAction) {
+        if(!financeAction.disabled) {
+          const action=financeAction.dataset.financeEditorAction;
+          if(action==='planner_yaml'||this.isPlannerEditorStep(action)) this.openFinanceEditor(action);
+          else if(action==='local-yaml') this.openFinanceEditor('local_yaml');
+          else if(action==='open'||action==='yaml') this.openFinanceEditor(action==='yaml'?'core_finance_yaml':'core_finance_forecast');
+          else if(action==='close') this.closeFinanceEditor();
+          else if(action==='review'||action==='save') this.advanceFinanceEditor(action==='save');
+        }
+        return;
+      }
       const coreModule = event.target.closest('[data-rhi-module]');
       if (coreModule) {
         this.selectNavigation(coreModule.dataset.rhiModule || 'energy', '');
@@ -1604,10 +2084,7 @@
       }
       const settingsTopic = event.target.closest('[data-settings-topic-profile]');
       if (settingsTopic && !settingsTopic.disabled) {
-        this.selectedStrategyProfileId = settingsTopic.dataset.settingsTopicProfile || '';
-        this.persistInteractionContext();
-        this._forceRender = true;
-        this.render();
+        this.trySelectStrategyProfile(settingsTopic.dataset.settingsTopicProfile || '');
         return;
       }
       const strategyEdit = event.target.closest('[data-strategy-edit]');
@@ -1669,7 +2146,7 @@
       const consumerFilter = event.target.closest('[data-consumer-filter]');
       if (consumerFilter && !consumerFilter.disabled) { this.consumerFilter = consumerFilter.dataset.consumerFilter || 'all'; this.render(); return; }
       const profilePick = event.target.closest('[data-strategy-profile-id]');
-      if (profilePick && !profilePick.disabled) { this.selectedStrategyProfileId = profilePick.dataset.strategyProfileId || ''; this.render(); return; }
+      if (profilePick && !profilePick.disabled) { this.trySelectStrategyProfile(profilePick.dataset.strategyProfileId || ''); return; }
       const energyHistoryPeriod = event.target.closest('[data-energy-history-period]');
       if (energyHistoryPeriod && !energyHistoryPeriod.disabled) {
         this.selectedEnergyHistoryPeriodId = energyHistoryPeriod.dataset.energyHistoryPeriod || 'day';
@@ -1745,10 +2222,21 @@
       }
     }
     onInput(event) {
+      const financeField=event.target.closest('[data-finance-editor-field]');
+      if(financeField) {
+        const session=this._financeEditor, key=financeField.dataset.financeEditorField;
+        if(session?.stage==='scope'&&!session.busy&&this.financeEditorCurrent(session)&&key==='scope') {
+          session.selectedScope=Object.hasOwn(session.scopes,financeField.value)?financeField.value:'';
+        } else if(session?.stage==='edit'&&!session.busy&&this.financeEditorCurrent(session)&&Object.hasOwn(session.draft,key)) {
+          session.draft[key]=financeField.type==='checkbox'?financeField.checked:
+            session.editorFields?.[key]?.kind==='integer'?(Number.isInteger(financeField.valueAsNumber)?financeField.valueAsNumber:null):financeField.value;
+        }
+        return;
+      }
       const profileSelect = event.target.closest('[data-strategy-profile-select]');
       if (profileSelect && !profileSelect.disabled) {
-        this.selectedStrategyProfileId = profileSelect.value || '';
-        this.render();
+        if (!this.trySelectStrategyProfile(profileSelect.value || ''))
+          profileSelect.value=this.selectedStrategyProfileId || '';
         return;
       }
       const editor = event.target.closest('[data-property-key]');
@@ -1831,6 +2319,7 @@
       });
     }
     onChange(event) {
+      if(event.target.closest('[data-finance-editor-field]')) { this.onInput(event); return; }
       const nativePlanningSelect=event.target.closest('[data-planning-select]');
       if(nativePlanningSelect && !nativePlanningSelect.disabled) {
         const kind=String(nativePlanningSelect.dataset.planningSelect || '');
@@ -1868,7 +2357,11 @@
       const consumerFilterSelect = event.target.closest('[data-consumer-filter-select]');
       if (consumerFilterSelect && !consumerFilterSelect.disabled) { this.consumerFilter = consumerFilterSelect.value || 'all'; this.render(); return; }
       const profileSelect = event.target.closest('[data-strategy-profile-select]');
-      if (profileSelect && !profileSelect.disabled) { this.selectedStrategyProfileId = profileSelect.value || ''; this.render(); return; }
+      if (profileSelect && !profileSelect.disabled) {
+        if (!this.trySelectStrategyProfile(profileSelect.value || ''))
+          profileSelect.value=this.selectedStrategyProfileId || '';
+        return;
+      }
       const scopeSelect = event.target.closest('[data-scope-select]');
       if (scopeSelect && !scopeSelect.disabled) {
         const context = scopeSelect.dataset.scopeContext || 'outlook';
@@ -1988,7 +2481,7 @@
             && this.valuesEqual(fb.value, operation.readback_value)
             && this.valuesEqual(fb.value, rowValue(row, null))) {
           this.writeFeedback[propertyKey] = { ...fb, state: 'accepted', acceptedValue: rowValue(row, null), updated: Date.now(), confirmedOperationId: operationId };
-          delete this.editDrafts[propertyKey];
+          if(this.valuesEqual(this.editDrafts[propertyKey],fb.value)) delete this.editDrafts[propertyKey];
         } else if (fb.transportComplete) {
           this.writeFeedback[propertyKey] = { ...fb, state: 'verifying' };
         }
@@ -2038,13 +2531,85 @@
         bubbles: true, composed: true, detail: { operation_id: meta.operationId, property_id: payload.property_id, value: finalValue, context }
       }));
     }
+    async saveLocalConfigurationDrafts(prepared) {
+      // Preserve the existing inline editor and feedback. Its configuration
+      // save is the same admin-protected native Options Flow as HA/YAML.
+      if(this._localSaveBusy||!prepared.length) return;
+      const hass=this._hass;
+      const t=(key,fallback)=>rhiEnergyT(hass,'settings.atomic.'+key,{},fallback);
+      const reject=(reason,state='rejected')=>{
+        for(const row of prepared) this.writeFeedback[row.key]={state,reason,updated:Date.now()};
+        this.render();
+      };
+      if(hass?.user?.is_admin!==true||typeof hass.callApi!=='function') {
+        reject(t('admin','An administrator must review and save a group of settings.'));
+        return;
+      }
+      this._localSaveBusy=true;
+      let opened,submitted=false;
+      const sameUser=()=>this.isConnected&&this._hass?.user?.is_admin===true&&this._hass?.user?.id===hass.user.id;
+      try {
+        const ids=prepared.map(row=>row.pid);
+        if(new Set(ids).size!==ids.length) throw Error('duplicate_scope');
+        opened=await this.startEnergyOptionsFlow(hass,'local_yaml',ids);
+        const aliases=Object.fromEntries(Object.entries(opened.fields).map(([key,pid])=>[pid,key]));
+        const patch=Object.fromEntries(prepared.map(row=>[aliases[row.pid],row.value]));
+        const review=await hass.callApi('POST',opened.path,patch);
+        if(review?.flow_id!==opened.id||review.type!=='form'||review.step_id!=='local_configuration_review') throw Error('review_unavailable');
+        const changes=JSON.parse(review.description_placeholders?.changes||'null');
+        if(!changes||typeof changes!=='object'||Array.isArray(changes)) throw Error('review_unavailable');
+        for(const [key,row] of Object.entries(changes)) {
+          if(!Object.hasOwn(patch,key)||!row||!Object.hasOwn(row,'before')||row.after!==patch[key]) throw Error('review_unavailable');
+        }
+        for(const [key,value] of Object.entries(patch)) {
+          if(!Object.hasOwn(changes,key)&&opened.values[key]!==value) throw Error('review_unavailable');
+        }
+        if(!sameUser()||prepared.some(row=>this.editDrafts[row.key]!==row.raw)) return;
+        const lines=prepared.filter(row=>Object.hasOwn(changes,aliases[row.pid])).map(row=>{
+          const change=changes[aliases[row.pid]];
+          return row.label+': '+String(change.before??'—')+' → '+String(change.after);
+        });
+        if(!window.confirm(t('review','Review settings before saving together:')+'\n\n'+(lines.join('\n')||t('unchanged','No changes')))) return;
+        if(!sameUser()) return;
+        for(const row of prepared) {
+          if(!Object.hasOwn(changes,aliases[row.pid])) continue;
+          this.writeFeedback[row.key]={state:'pending',value:row.value,readbackProperty:row.pid,
+            previousOperationId:row.previousOperationId,issuedAt:Date.now(),updated:Date.now()};
+        }
+        submitted=true;
+        this.render();
+        const result=await hass.callApi('POST',opened.path,{confirm:true});
+        if(result?.type!=='create_entry') throw Error('save_unconfirmed');
+        opened=null;
+        if(!sameUser()) return;
+        for(const row of prepared) {
+          if(Object.hasOwn(changes,aliases[row.pid])) {
+            this.writeFeedback[row.key]={...this.writeFeedback[row.key],state:'verifying',transportComplete:true,updated:Date.now()};
+          } else if(this.editDrafts[row.key]===row.raw) {
+            // No write/operation for an unchanged, owner-confirmed value.
+            delete this.editDrafts[row.key];
+          }
+        }
+        this.reconcileWriteFeedback();
+        this.render();
+      } catch {
+        if(sameUser()) reject(submitted?t('unconfirmed','Save or readback could not be confirmed. Check the actual settings before retrying.'):
+          t('invalid','The selected settings cannot be reviewed together. Check the current group and values.'),submitted?'timed_out':'rejected');
+      } finally {
+        if(opened) await this.cancelFinanceOptionsFlow(hass,opened.path);
+        this._localSaveBusy=false;
+        if(sameUser()) this.render();
+      }
+    }
     savePropertyDrafts(profileId = '') {
       const runtime = this.runtime();
       const selectedProfile = profileId ? runtime.strategyProfileFor(profileId) : null;
       const allowedKeys = selectedProfile ? new Set(this.profileEditableRows(runtime, selectedProfile).map(row => this.propertyKeyFor(row)).filter(Boolean)) : (profileId === 'pricing_settings' ? new Set(Object.keys(this.editDrafts || {}).filter(key => String(key).startsWith('pricing.'))) : null);
       const drafts = Object.entries(this.editDrafts || {}).filter(([key]) => !allowedKeys || allowedKeys.has(key));
-      if (!drafts.length) return;
-      let dispatched = 0;
+      if (!drafts.length || this._localSaveBusy) return;
+      const prepared=[];
+      let invalid=false;
+      let local=!!selectedProfile||profileId==='pricing_settings';
       drafts.forEach(([propertyKey, raw]) => {
         const catalogRow = runtime.editableProperty(propertyKey);
         const row = runtime.row(propertyKey);
@@ -2052,14 +2617,33 @@
         const effectiveRow = catalogRow || profileRow || (row && !row.missing ? row : null);
         if (!this.isWritableRow(effectiveRow)) {
           this.writeFeedback[propertyKey] = { state: 'rejected', reason: effectiveRow?.editable_reason || 'Editing is unavailable', updated: Date.now() };
+          invalid=true;
           return;
         }
         const control = this.shadowRoot.querySelector(`[data-property-key="${CSS.escape(propertyKey)}"]`);
         const inputType = String(control?.type || '').toLowerCase();
         const value = inputType === 'checkbox' ? !!raw : ((inputType === 'number' || inputType === 'range') ? Number(raw) : raw);
-        this.requestPropertyWrite(propertyKey, value, { source: 'strategy_save', profile_id: effectiveRow?.profile_id || profileId, field_key: effectiveRow?.field_key || '' });
-        dispatched += 1;
+        const meta=this.writeMeta(effectiveRow);
+        const owner=effectiveRow?.write?.owner_operation_id;
+        const localRow=['energy.pricing.set_property','energy.strategy.set_property','energy.metering.set_property'].includes(owner);
+        local=local||localRow;
+        prepared.push({key:propertyKey,raw,value:coerceAllowedValue(effectiveRow,value),pid:meta.propertyId,
+          label:String(effectiveRow.display_name||effectiveRow.label||propertyKey),
+          previousOperationId:String(objectFrom(row?.operation||effectiveRow?.operation||{}).operation_id||''),
+          context:{source:'strategy_save',profile_id:effectiveRow?.profile_id||profileId,field_key:effectiveRow?.field_key||''}});
       });
+      if(local&&(this._hass?.user?.is_admin===true||drafts.length>1)) {
+        if(invalid) {
+          for(const row of prepared) this.writeFeedback[row.key]={state:'rejected',reason:rhiEnergyT(this._hass,'settings.atomic.invalid',{},'The selected settings cannot be reviewed together.'),updated:Date.now()};
+          this.render();
+          return;
+        }
+        this.saveLocalConfigurationDrafts(prepared);
+        return;
+      }
+      // Preserve the established individual operational write/readback route;
+      // non-admin single-property actions never gain Options Flow authority.
+      for(const row of prepared) this.requestPropertyWrite(row.key,row.value,row.context);
       this.render();
     }
     propertyDraftBar() { return ''; }
@@ -2390,7 +2974,7 @@
           : '';
         return selector + horizon;
       }
-      if (tab === 'value') return this.componentPeriodSelector(rt.meteringPeriods().length ? rt.meteringPeriods() : this.defaultMeteringPeriods(), this.selectedMeteringPeriodId, 'value');
+      if (tab === 'value' && !this.coreFinanceInstalled()) return this.componentPeriodSelector(rt.meteringPeriods().length ? rt.meteringPeriods() : this.defaultMeteringPeriods(), this.selectedMeteringPeriodId, 'value');
       return '';
     }
 
@@ -2443,7 +3027,8 @@
     }
     valueTariffRows(rt, breakdown = {}) {
       const all = rt.allRows ? [...rt.allRows().values()] : [];
-      const findRow = (spec) => all.find(row => {
+      const findRow = (spec) => (spec.id==='commodity'?all.find(row=>
+        String(row.property_id||row.key||'')==='pricing.spot_eur_kwh'):null) || all.find(row => {
         const text = [row.key,row.property_key,row.property_id,row.display_name,row.name].filter(Boolean).join(' ');
         return spec.match.test(text);
       }) || null;
@@ -2496,26 +3081,26 @@
       const importCost=asNumber(summary.import_cost_eur);
       const exportRevenue=asNumber(summary.export_revenue_eur);
       const netEnergyCost=asNumber(summary.net_energy_cost_eur);
-      const accountingReady=summary.available === true;
-      const actualResultComplete=summary.actual_complete === true;
+      const accountingReady=valueProjection.available === true;
+      const actualResultComplete=accountingReady && valueProjection.actual_complete === true;
       const state=actualResultComplete ? 'OK' : accountingReady ? 'PARTIAL' : 'UNAVAILABLE';
       const stateLabel=actualResultComplete ? 'Available' : accountingReady ? 'Partial' : 'Unavailable';
       const resultCompletenessLabel=actualResultComplete ? 'Actual result complete' : stateLabel;
       const resultScopeLabel=actualResultComplete
         ? 'Comparison and per-asset allocation are not evaluated.'
-        : String(summary.reason || 'Financial result is not complete.');
+        : String(valueProjection.reason || 'Financial result is not complete.');
       const interpretation=net !== null
         ? `${label} financial result is ${net >= 0 ? 'positive' : 'negative'}.`
         : `${label} financial result is unavailable.`;
       const attention=actualResultComplete
         ? `Measured import cost and export revenue are complete for ${label.toLowerCase()}.`
-        : String(summary.reason || 'Financial calculation is not available yet.');
+        : String(valueProjection.reason || 'Financial calculation is not available yet.');
       return {
         period:summary, periodId, label, state, stateLabel, resultCompletenessLabel, resultScopeLabel,
         actualResultComplete, counterfactualEvaluated:false, attributionEvaluated:false,
         currency, net, importCost, exportRevenue, netEnergyCost,
         savings:null, avoided:null, selfConsumption:null, breakdown:{}, consumers:[],
-        interpretation, attention, reason:String(summary.reason || ''),
+        interpretation, attention, reason:String(valueProjection.reason || ''),
         tariffs:this.valueTariffRows(rt, {}), accountingReady,
         pricingComplete:objectFrom(rt.canonicalProduct().configuration?.pricing || {}).accounting_configuration_complete === true
       };
@@ -2814,7 +3399,13 @@
       const batteryState = current.battery.label;
       const selectedContext = this.selectedHorizon(rt.outlookHorizons(), this.selectedOutlookHorizonId);
       const meteringContext = this.meteringHeaderContext(rt);
-      const valueContext = this.valuePeriodContext(rt);
+      const coreFinanceInstalled = this.coreFinanceInstalled();
+      const coreFinanceActive = coreFinanceInstalled && this.coreFinanceAvailable();
+      // Finance owns the resident period selector and monetary presentation.
+      // Do not evaluate the transitional local Value model when Core is present.
+      const valueContext = coreFinanceInstalled ? null : this.valuePeriodContext(rt);
+      const financeText=key=>rhiEnergyT(this._hass,'core.finance.'+key);
+      const sharedText=(key,fallback)=>rhiEnergyT(this._hass,key,{},fallback);
       const contextTomorrow = this.isFutureHorizon(selectedContext);
       const contextLabel = contextTomorrow ? 'Tomorrow' : 'Today';
       const contextSupply = objectFrom(selectedContext?.summary?.supply || {});
@@ -2840,7 +3431,22 @@
         metering: { image:hbEnergyHeroAsset('metering'), icon:'▥', eyebrow:rhiEnergyT(this._hass,'hero.metering',{},'Metering'), title:meteringContext.label, value:meteringContext.solar === null ? 'Unavailable' : fmtKwh(meteringContext.solar), unit:'Solar production', explanation:`Measured energy flows this ${meteringContext.label.toLowerCase()}`, tone:'blue', metrics:[['▥','Consumption',meteringContext.consumption === null ? 'Unavailable' : fmtKwh(meteringContext.consumption),meteringContext.label],['☀','Solar',meteringContext.solar === null ? 'Unavailable' : fmtKwh(meteringContext.solar),meteringContext.label],['↓','Grid import',meteringContext.gridImport === null ? 'Unavailable' : fmtKwh(meteringContext.gridImport),meteringContext.label],['↑','Grid export',meteringContext.gridExport === null ? 'Unavailable' : fmtKwh(meteringContext.gridExport),meteringContext.label]] },
         intelligence: { image:hbEnergyHeroAsset('intelligence'), icon:'✦', eyebrow:rhiEnergyT(this._hass,'hero.home_intelligence',{},'Home Intelligence'), title:status, value:this.productStateLabel(rt.value('energy_intelligence.automation_mode','advice'), 'Advice'), unit:'automation mode', explanation:'Your home energy control center', tone:'orange', metrics:[['✓','Status',status,'Current intelligence state'],['✦','Confidence',this.productStateLabel(decision.confidence || rt.value('energy_intelligence.confidence','unknown'), 'Not available'),'Decision confidence'],['◎','Recommendation',recommendation,'What Home Intelligence advises'],['✦','Decision',this.productStateLabel(decision.product_state || decision.status || 'available', 'Available'),'Product decision state']] },
         retrospective: (() => { const review=this.retrospectiveModel(); return { image:hbEnergyHeroAsset('intelligence'), icon:'↺', eyebrow:rhiEnergyT(this._hass,'hero.energy_retrospective',{},'Energy retrospective'), title:review.rating, value:review.scoreText, unit:'intelligence performance', explanation:review.explanation, tone:'purple', metrics:[['◎','Coverage',review.coverageText,'Measured evidence'],['✦','Confidence',review.confidence,'Assessment confidence'],['↗','Trend',review.trendText,'Compared with previous period'],['✓','Objectives',String(review.kpis.length),'Measured goals']] }; })(),
-        value: { image:hbEnergyHeroAsset('value'), icon:'€', eyebrow:rhiEnergyT(this._hass,'hero.energy_value',{},'Energy value'), title:valueContext.label, value:this.valueMoney(valueContext.net,valueContext.currency,valueContext.state), unit:'net financial result', explanation:valueContext.attention, tone:'green', metrics:[['✓','Result',valueContext.resultCompletenessLabel,'Measured site accounting'],['↓','Import cost',this.valueMoney(valueContext.importCost,valueContext.currency,valueContext.state),valueContext.label],['↑','Export revenue',this.valueMoney(valueContext.exportRevenue,valueContext.currency,valueContext.state),valueContext.label],['€','Net energy cost',this.valueMoney(valueContext.netEnergyCost,valueContext.currency,valueContext.state),valueContext.label]] }
+        value: coreFinanceInstalled
+          ? { image:hbEnergyHeroAsset('value'), icon:'€',
+            eyebrow:rhiEnergyT(this._hass,'hero.energy_value',{},'Energy value'),
+            title:coreFinanceActive ? 'Core Finance' : financeText('not_ready'),
+            value:'—', unit:financeText(coreFinanceActive?'open':'unavailable'),
+            explanation:financeText(coreFinanceActive?'authority':'wait'),
+            tone:'green', metrics:coreFinanceActive
+              ? [['€',financeText('valuation'),'Core Finance',financeText('read_only')],
+                ['↗',financeText('forecast'),'Core Finance',financeText('intervals')],
+                ['◷',sharedText('common.period','Period'),financeText('select_period'),financeText('no_local')],
+                ['✓',financeText('evidence'),financeText('see_finance'),financeText('quality')]]
+              : [['€',financeText('valuation'),sharedText('common.not_available','Unavailable'),financeText('not_ready')],
+                ['↗',financeText('forecast'),sharedText('common.not_available','Unavailable'),financeText('waiting')],
+                ['◷',sharedText('common.period','Period'),sharedText('common.not_available','Unavailable'),financeText('no_fallback')],
+                ['✓',financeText('evidence'),financeText('unverified'),financeText('reporting_unavailable')]] }
+          : { image:hbEnergyHeroAsset('value'), icon:'€', eyebrow:rhiEnergyT(this._hass,'hero.energy_value',{},'Energy value'), title:valueContext.label, value:this.valueMoney(valueContext.net,valueContext.currency,valueContext.state), unit:'net financial result', explanation:valueContext.attention, tone:'green', metrics:[['✓','Result',valueContext.resultCompletenessLabel,'Measured site accounting'],['↓','Import cost',this.valueMoney(valueContext.importCost,valueContext.currency,valueContext.state),valueContext.label],['↑','Export revenue',this.valueMoney(valueContext.exportRevenue,valueContext.currency,valueContext.state),valueContext.label],['€','Net energy cost',this.valueMoney(valueContext.netEnergyCost,valueContext.currency,valueContext.state),valueContext.label]] }
       };
       const profileKey = hbEnergyProfileKey(tab);
       const baseProfile = profiles[profileKey] || profiles.overview;
@@ -2848,7 +3454,9 @@
       const badgeKey = tab === 'gas' ? '' : tab === 'solar' ? 'solar.power_kw' : tab === 'battery' ? 'battery.soc_pct' : tab === 'flow' ? 'grid.flow_direction' : tab === 'metering' ? 'metering.integrity_state' : tab === 'value' ? 'value_accounting.state' : 'energy_intelligence.status';
       let rawBadge = badgeKey ? String(this.rowStatus(rt.row(badgeKey)) || '').trim().toLowerCase() : '';
       if (tab === 'metering') rawBadge = String(meteringContext.health || rawBadge).toLowerCase();
-      if (tab === 'value') rawBadge = String(valueContext.state || rawBadge).toLowerCase();
+      if (tab === 'value') rawBadge = coreFinanceInstalled
+        ? (coreFinanceActive ? 'core_finance' : 'core_finance_unavailable')
+        : String(valueContext.state || rawBadge).toLowerCase();
       const attentionBadgeByTab = {gas:'Gas meter needs attention',overview:'Overview needs attention',outlook:'Forecast needs attention',flow:'Flow needs attention',solar:'Solar needs attention',battery:'Home Battery needs attention',consumers:'Consumers need attention',strategies:'Strategy needs attention',metering:'Measurements need attention',intelligence:'Guidance needs attention',retrospective:'Review needs evidence',value:'Financial setup needs attention'};
       // R3.70.0: hero availability is based on required tab interfaces, not optional row completeness.
       // Optional fields remain local to their own cards and Diagnostics and may not degrade the whole tab.
@@ -2867,9 +3475,11 @@
         badgeText = review.available ? 'Available' : 'Collecting evidence';
         badgeTone = review.available ? 'ok' : 'neutral';
       } else if (tab === 'value') {
-        const valueUnavailable = !valueContext.accountingReady;
-        badgeText = valueUnavailable ? valueContext.stateLabel : 'Available';
-        badgeTone = valueUnavailable ? 'neutral' : 'ok';
+        const valueUnavailable = !valueContext?.accountingReady;
+        badgeText = coreFinanceInstalled
+          ? (coreFinanceActive ? 'Core Finance' : financeText('not_ready'))
+          : valueUnavailable ? valueContext.stateLabel : 'Available';
+        badgeTone = coreFinanceInstalled || valueUnavailable ? 'neutral' : 'ok';
       } else if (tab === 'metering') {
         badgeText = meteringContext.qualityLabel;
         badgeTone = meteringContext.qualityLabel === 'Verified' ? 'ok' : meteringContext.qualityLabel === 'Unavailable' ? 'neutral' : 'attention';
@@ -5393,6 +6003,7 @@
         <section class="panel strategyAutomationMode compactSettingsBlock"><div><h2>${escapeHtml(rhiEnergyT(this._hass,'settings.automation',{},'Automation'))}</h2><p>${escapeHtml(rhiEnergyT(this._hass,'settings.automation_desc',{},'Choose how much Home Intelligence may act for you.'))}</p></div>${automationControl}${this.editablePropertyFeedback(automationRow)}</section>
         <section class="panel settingsTopicChooser"><div class="settingsTopicHead"><h2>${escapeHtml(rhiEnergyT(this._hass,'settings.adjust',{},'What do you want to adjust?'))}</h2><p>${escapeHtml(rhiEnergyT(this._hass,'settings.adjust_desc',{},'Settings are grouped by the part of your energy system you want to influence.'))}</p></div><div class="settingsTopicGrid">${topicButtons || '<div class="empty"><b>No settings topics available</b><span>No adjustable Energy settings are currently available.</span></div>'}</div></section>
         ${selected ? `<section class="settingsSelectedTopic"><div class="settingsSelectedTopicHead"><div><small>${escapeHtml(rhiEnergyT(this._hass,"nav.settings",{},"Settings").toUpperCase())}</small><h2>${escapeHtml(selectedTopic)}</h2></div>${variantSelect}</div>${this.strategyProfileCard(rt,selected)}</section>` : ''}
+        ${this.financeHandoffSettings()}
         <details class="panel settingsAdvancedDisclosure"><summary>Advanced</summary><div class="settingsAdvancedBody">
           <section><h3>${escapeHtml(rhiEnergyT(this._hass,'settings.effective',{},'Effective behavior'))}</h3><div class="effectivePolicyList">${effectiveRows || '<div class="empty compact"><b>No effective behavior available</b></div>'}</div></section>
           ${participation ? `<section><h3>${escapeHtml(rhiEnergyT(this._hass,'settings.participants',{},'Participating assets'))}</h3><div class="settingsParticipationTree">${participation}</div></section>` : ''}
@@ -5515,19 +6126,42 @@
     }
     flexibleLoadMeteringRows(rt, periodId = 'today') {
       const period=rt.meteringPeriods().find(row=>row.period_id===String(periodId || 'today'));
-      const attributed=period?.flexible_assets_kwh;
-      if(!attributed || typeof attributed !== 'object' || Array.isArray(attributed)) return [];
-      const quality=String(period?.field_quality?.flexible_loads_energy_in_kwh || 'UNKNOWN').toUpperCase();
-      return Object.entries(attributed).filter(([id,value])=>
-        !!String(id || '').trim() && value !== null && value !== undefined &&
-        Number.isFinite(Number(value)) && Number(value)>=0
-      ).map(([asset_id,value])=>({
-        asset_id,label:rt.assetName(asset_id) || asset_id,value:Number(value),unit:'kWh',
-        measurement_state:quality,status:quality,
+      if (!period) return [];
+      const finite=value=>typeof value==='number' && Number.isFinite(value) && value>=0;
+      const attributionQuality=String(period.flexible_attribution_quality || 'UNKNOWN').toUpperCase();
+      const siteQuality=String(period.field_quality?.flexible_loads_energy_in_kwh || 'UNKNOWN').toUpperCase();
+      const makeRow=(label,value,quality,extra={})=>({
+        label,value,unit:'kWh',measurement_state:quality,status:quality,
         status_label:quality==='OK'?'Measured':'Measurement needs verification',
-        metric_key:'flexible_assets_kwh',
-        source:'RHI_ENERGY_METERING_PERIOD_V1',ux_visible:true
+        source:'RHI_ENERGY_METERING_PERIOD_V1',ux_visible:true,...extra
+      });
+      const entries=value=>value && typeof value==='object' && !Array.isArray(value) ?
+        Object.entries(value).filter(([id,kwh])=>!!id.trim() && finite(kwh)) : [];
+      const rows=entries(period.flexible_assets_kwh).map(([asset_id,value])=>
+        makeRow(rt.assetName(asset_id)||asset_id,value,attributionQuality,{
+          asset_id,metric_key:'flexible_assets_kwh',
+          status_label:attributionQuality==='OK'?'Measured · assigned':attributionQuality==='PARTIAL'?'Assigned · partial period':'Attribution unverified'
+        }));
+      if(finite(period.unattributed_flexible_kwh)) rows.push(makeRow(
+        'Unassigned charging energy',period.unattributed_flexible_kwh,siteQuality,{
+          metric_key:'unattributed_flexible_kwh',unattributed:true,
+          status_label:'Not assigned to a vehicle'
+        }));
+      if(finite(period.legacy_flexible_total_kwh)) rows.push(makeRow(
+        'Historical charging energy',period.legacy_flexible_total_kwh,siteQuality,{
+          metric_key:'legacy_flexible_total_kwh',status_label:'Before attribution cutover'
+        }));
+      for(const [asset_id,value] of entries(period.legacy_flexible_assets_kwh)) rows.push(makeRow(
+        rt.assetName(asset_id)||asset_id,value,'PARTIAL',{
+          asset_id,metric_key:'legacy_flexible_assets_kwh',historical_detail:true,
+          source_label:'Historical detail · unverified, not additive',
+          status_label:'Historical · attribution unverified'
+        }));
+      const total=period.summary?.measured?.flexible_loads_energy_in_kwh;
+      if(finite(total)) rows.push(makeRow('Total Flexible Loads',total,siteQuality,{
+        metric_key:'flexible_loads_energy_in_kwh',is_total:true
       }));
+      return rows;
     }
 
     meteringRowsFromRecords(_rt, periodId = 'today') {
@@ -5612,7 +6246,7 @@
       const totals = visibleRows.filter(item => item.row.is_total);
       const renderRow = ({ row, ux }, total = false) => {
         const label = ux.unattributed ? 'Unassigned charging energy' : (total ? 'Total Flexible Loads' : row.label);
-        const displayValue = ux.measured ? this.meteringDisplayValue(row) : ux.label;
+        const displayValue = typeof row.value==='number' && Number.isFinite(row.value) && row.value>=0 ? this.meteringDisplayValue(row) : ux.label;
         const statusText = row.status_label || ux.label;
         const assetId = String(firstDefined(row.asset_id,row.flexible_asset_id,row.consumer_id,row.source_asset_id,'') || '');
         const asset = !total && !ux.unattributed && assetId ? this.energyAssetContext(rt, rt.asset(assetId) || { ...row, asset_id:assetId }) : null;
@@ -5621,7 +6255,7 @@
       };
       const bodyRows = [...details.map(item => renderRow(item,false)), ...totals.map(item => renderRow(item,true))];
       const body = bodyRows.length ? bodyRows.join('') : `<tr><td colspan="3"><div class="empty"><b>${escapeHtml(rhiEnergyT(this._hass,"metering.no_flexible",{},"No Flexible Load measurements available"))}</b><span>${escapeHtml(rhiEnergyT(this._hass,"metering.no_flexible_desc",{},"Measurements appear when Energy publishes a visible period record."))}</span></div></td></tr>`;
-      return `<section class="panel wide flexibleMeteringPanel"><div class="meteringCardHead"><div><h2>${escapeHtml(rhiEnergyT(this._hass,'metering.flexible_loads',{},'Flexible Loads'))}</h2><p>Measured consumption per Flexible Load for ${escapeHtml(String(periodLabel || 'the selected period').toLowerCase())}. Home Battery is reported separately as Flexible Storage.</p></div></div><div class="tableWrap"><table class="flexibleMeteringTable"><thead><tr><th>Flexible Load</th><th class="numeric">Measured energy</th><th>Status</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
+      return `<section class="panel wide flexibleMeteringPanel"><div class="meteringCardHead"><div><h2>${escapeHtml(rhiEnergyT(this._hass,'metering.flexible_loads',{},'Flexible Loads'))}</h2><p>Measured charging energy for ${escapeHtml(String(periodLabel || 'the selected period').toLowerCase())}. Historical vehicle detail is unverified and is not added to the physical total. Home Battery is reported separately.</p></div></div><div class="tableWrap"><table class="flexibleMeteringTable"><thead><tr><th>Flexible Load</th><th class="numeric">Measured energy</th><th>Status</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
     }
     meteringCleanPage(vm) {
       const { label, rows, conclusion, command, flexibleLoadRows = [] } = vm;
@@ -5816,7 +6450,17 @@
 
     value(rt) {
       const pageVm = this.buildPageViewModel(rt, 'value');
-      const v = this.valuePeriodContext(rt);
+      if (this.coreFinanceInstalled()) {
+        // Once Core is installed, its absence during startup is a HOLD, not
+        // permission to reactivate Energy-owned money or its tariff editors.
+        // With no Core installed, preserve existing resident behavior until
+        // the full site financial migration is qualified.
+        const ready = this.coreFinanceAvailable();
+        const t=key=>escapeHtml(rhiEnergyT(this._hass,'core.finance.'+key));
+        const content = `<p>${t(ready?'ready':'wait')}</p>${ready?'<rhi-finance-card data-core-finance-value></rhi-finance-card>':''}`;
+        return `${this.tabExperienceHeader(rt,'value',pageVm)}<div id="value-body" class="valuePage"><section class="panel wide"><h2>${t('title')}</h2>${content}</section></div>`;
+      }
+      const v = pageVm.valueContext || this.valuePeriodContext(rt);
       const money = (x) => this.valueMoney(x, v.currency, v.state, '—');
       const hasFinancialValue = [v.net,v.importCost,v.exportRevenue,v.netEnergyCost].some(value => asNumber(value) !== null);
       const pricingEditing = this.strategyEditProfileId === 'pricing_settings';
@@ -6169,6 +6813,14 @@
           : 'No effective planning provider is currently published. Check the Energy planner configuration and source completeness.';
         return `${this.tabExperienceHeader(rt,'planning',planningHeader)}${this.planningProviderControls(rt)}${this.contractGap('Tactical planning unavailable',reason)}`;
       }
+      const externalOutlook=objectFrom(vm.summary.specialist_outlook);
+      const specialistRows=externalOutlook.source==='robotix_multicharge' &&
+        externalOutlook.execution_authorized===false ? asArray(externalOutlook.assets) : [];
+      const specialistPreview=specialistRows.length ? `<section class="panel plannedFlexibleLoads"><div class="energySectionHead"><div><h2>MultiCharge · native charging outlook</h2><p>External charging proposals are included in the advisory site balance. Combined site capacity is not yet qualified; these are not Energy commands.</p></div></div><div class="planningLoadList">${specialistRows.map(row=>{
+        const current=Number.isFinite(Date.parse(row.valid_until))&&Date.parse(row.valid_until)>Date.now();
+        const value=(key)=>current&&typeof row[key]==='number'&&Number.isFinite(row[key])&&row[key]>=0 ? fmtKwh(row[key],'—') : 'Unavailable';
+        return `<article class="planningLoadRow"><div class="planningLoadIdentity"><b>${escapeHtml(row.display_name||row.asset_id)}</b></div><div><small>Proposed energy</small><b>${escapeHtml(value('proposed_kwh'))}</b></div><div><small>Reserved energy</small><b>${escapeHtml(value('reserved_kwh'))}</b></div><div><small>Native coverage</small><b>${escapeHtml(current?String(row.coverage||'Unavailable'):'Expired or unavailable')}</b></div></article>`;
+      }).join('')}</div></section>` : '';
       const participatingCount = assetTotals.length;
       const nextLines = assetTotals.map(item => this.assetIdentityChip(item.asset,fmtKw(firstDefined(item.asset.requested_power_kw,item.asset.requested_charge_power_kw,item.asset.requested_power_kw_effective),'—'))).join('');
       const planningLoadRows = assetTotals.map(item => {
@@ -6190,10 +6842,11 @@
         ].filter(Boolean);
         return `<article class="planningLoadRow compactPlanningLoad"><div class="planningLoadIdentity">${this.assetVisual(item.asset,{size:'sm',fallbackIcon:this.planningAssetIcon(item.asset)})}<div><b>${escapeHtml(this.planningAssetName(item.asset))}</b><small>${escapeHtml(eligibility)}</small></div></div><div class="compactPlanningFacts">${facts.map(([label,value])=>`<span><small>${escapeHtml(label)}</small><b>${escapeHtml(value)}</b></span>`).join('')}</div><b class="planStatusBadge ${/at.?risk|blocked|failed|incomplete/i.test(String(planStatus))?'exception':'unknown'}">${escapeHtml(planStatus)}</b></article>`;
       }).join('');
-      const incompletePlanningRows = asArray(vm.assets).filter(asset => asset && asset.planning_input_ready === false).map(asset => { const blockers=asArray(asset.planning_blockers); const userReason=blockers.includes('target_soc_not_configured')?'Set a target charge level.':blockers.includes('ready_by_not_configured')?'Set a ready-by time.':blockers.includes('charger_not_assigned')?'Assign a charger.':'Charging information is incomplete.'; return `<article class="planningLoadRow planningInputIncomplete"><div class="planningLoadIdentity">${this.assetVisual(asset,{size:'sm',fallbackIcon:this.planningAssetIcon(asset)})}<div><div class="planningLoadName"><b>${escapeHtml(this.planningAssetName(asset))}</b></div><small>${escapeHtml(userReason)}</small></div></div><div><small>Current charge</small><b>${fmtPct(asset.current_soc_pct)}</b></div><div><small>${escapeHtml(rhiEnergyT(this._hass,"planning.target",{},"Target"))}</small><b>${fmtPct(asset.target_soc_pct)}</b></div><div><small>Ready by</small><b>${escapeHtml(asset.ready_by || 'Not set')}</b></div><div><small>Charging power</small><b>${fmtKw(asset.max_power_kw,'—')}</b></div><div><small>Status</small><b class="planStatusBadge exception">Needs setup</b></div></article>`; }).join('');
+      const incompletePlanningRows = asArray(vm.assets).filter(asset => asset && asset.planning_input_ready === false && asset.specialist_writer_reserved!==true).map(asset => { const blockers=asArray(asset.planning_blockers); const userReason=blockers.includes('target_soc_not_configured')?'Set a target charge level.':blockers.includes('ready_by_not_configured')?'Set a ready-by time.':blockers.includes('charger_not_assigned')?'Assign a charger.':'Charging information is incomplete.'; return `<article class="planningLoadRow planningInputIncomplete"><div class="planningLoadIdentity">${this.assetVisual(asset,{size:'sm',fallbackIcon:this.planningAssetIcon(asset)})}<div><div class="planningLoadName"><b>${escapeHtml(this.planningAssetName(asset))}</b></div><small>${escapeHtml(userReason)}</small></div></div><div><small>Current charge</small><b>${fmtPct(asset.current_soc_pct)}</b></div><div><small>${escapeHtml(rhiEnergyT(this._hass,"planning.target",{},"Target"))}</small><b>${fmtPct(asset.target_soc_pct)}</b></div><div><small>Ready by</small><b>${escapeHtml(asset.ready_by || 'Not set')}</b></div><div><small>Charging power</small><b>${fmtKw(asset.max_power_kw,'—')}</b></div><div><small>Status</small><b class="planStatusBadge exception">Needs setup</b></div></article>`; }).join('');
       return `${this.tabExperienceHeader(rt,'planning',planningHeader)}
       ${this.planningProviderControls(rt)}
       ${vm.previewOnly ? '<section class="panel compact"><b>Read-only deterministic preview</b><p>Provider held or input evidence incomplete. No automatic execution is authorized.</p></section>' : ''}
+      ${specialistPreview}
       ${this.bodyContextBar(rt,'planning','planning-body')}
       <div id="planning-body" class="planningPage"><section class="panel planningMatrixPanel"><div class="planningMatrixHead"><div><h2>${horizonLabel} energy allocations</h2><p>${escapeHtml(rhiEnergyT(this._hass,'planning.hourly_desc',{},'Hourly view of expected production, consumption, storage and grid exchange.'))}</p></div><span>Energy per interval (kWh)</span></div><div class="planningTableWrap"><table class="planningTable planningLaneTable"><thead><tr class="planningLaneGroups"><th rowspan="2"><span class="planningSystemHead">${this.planningIconBadge('◷','blue','system')}<b>Time</b></span></th>${sourceLaneCount?`<th colspan="${sourceLaneCount}">Sources</th>`:''}${consumerLaneCount?`<th colspan="${consumerLaneCount}">Consumers</th>`:''}${boundaryLaneCount?`<th colspan="${boundaryLaneCount}">Boundary</th>`:''}</tr><tr>${systemHeaders}${assetHeaders}${boundaryHeaders}</tr></thead><tbody>${rows}<tr class="planningTotalSpacer" aria-hidden="true"><td colspan="${1+sourceLaneCount+consumerLaneCount+boundaryLaneCount}"></td></tr><tr class="planningTotalRow"><th><b>TOTAL</b><small>for this period</small></th>${fixedTotalCells}${assetTotalCells}${boundaryTotalCells}</tr></tbody></table></div><div class="planningFooter"><div><small>Planned flexible energy (${horizonLabel.toLowerCase()})</small><div>${plannedTotals || '<span>—</span>'}</div>${summaryTotals}</div><div><small>Planning balance</small><b>${escapeHtml(balanceLabel)}</b></div><div><small>Confidence</small><b>${escapeHtml(this.productStateLabel(confidence,'Limited'))}</b></div><div><small>Operational rule</small><b>${escapeHtml(disclosure)}</b></div></div></section></div><section class="panel plannedFlexibleLoads" id="planning-flexible-loads"><div class="energySectionHead"><div><h2>Planned flexible loads</h2><p>Loads Home Intelligence is currently planning for this period.</p></div></div><div class="planningLoadList">${planningLoadRows || incompletePlanningRows || '<div class="empty"><b>No flexible loads currently need planning</b></div>'}</div></section>`;
     }
@@ -6304,7 +6957,12 @@
       return `<section class="panel"><h2>${escapeHtml(human(view))} unavailable</h2><p>${escapeHtml(rhiEnergyT(this._hass,'common.information_missing',{},'This information is not available yet.'))}</p>${diagnostics}</section>`;
     }
     viewContent(rt) {
-      const body = this.view === 'overview' ? this.overview(rt) : this.view === 'outlook' ? this.outlook(rt) : this.view === 'flow' ? this.flow(rt) : this.view === 'solar' ? this.solar(rt) : this.view === 'operational-planning' ? this.operationalPlanning(rt) : this.view === 'battery' ? this.battery(rt) : this.view === 'consumers' ? this.consumers(rt) : this.view === 'gas' ? this.gas(rt) : this.view === 'strategies' ? this.strategies(rt) : this.view === 'metering' ? this.metering(rt) : this.view === 'intelligence' ? this.intelligence(rt) : this.view === 'retrospective' ? this.retrospective(rt) : this.view === 'value' ? this.value(rt) : this.view === 'planning' ? this.planning(rt) : this.view === 'strategic-planning' ? this.strategicPlanning(rt) : this.placeholder(rt);
+      const native = this.view === 'overview' ? this.overview(rt) : this.view === 'outlook' ? this.outlook(rt) : this.view === 'flow' ? this.flow(rt) : this.view === 'solar' ? this.solar(rt) : this.view === 'operational-planning' ? this.operationalPlanning(rt) : this.view === 'battery' ? this.battery(rt) : this.view === 'consumers' ? this.consumers(rt) : this.view === 'gas' ? this.gas(rt) : this.view === 'strategies' ? this.strategies(rt) : this.view === 'metering' ? this.metering(rt) : this.view === 'intelligence' ? this.intelligence(rt) : this.view === 'retrospective' ? this.retrospective(rt) : this.view === 'value' ? this.value(rt) : this.view === 'planning' ? this.planning(rt) : this.view === 'strategic-planning' ? this.strategicPlanning(rt) : this.placeholder(rt);
+      // Shared products are separate owner-scoped views. Never replace the
+      // specialized Energy plan or intelligence result with a Core engine.
+      const body = native + (this.view === 'planning'
+        ? this.corePlanningSection() : this.view === 'intelligence'
+          ? this.coreNotificationsSection() : '');
       const marker = '</section>';
       const headerEnd = body.indexOf(marker);
       if (headerEnd < 0) return body;
@@ -6639,6 +7297,7 @@
       .solarStringLink{padding:9px;border-radius:11px}.solarStringSummary{gap:8px}.solarModuleGrid{gap:7px}.solarInverterGrid{gap:8px}.solarInverterStrings{margin:0;padding:0;border:0}
       .compactManagedAsset,.compactOperationalLoad{padding:9px 11px;border-radius:12px;margin:0;border:1px solid #e4eaf2;background:#fff}.managedAssetHeader{display:flex;justify-content:space-between;align-items:center;gap:10px}.managedAssetIdentity{display:flex;align-items:center;gap:9px;min-width:0}.managedAssetIdentity h3{margin:0;font-size:13px}.managedAssetIdentity span{display:block;margin-top:2px;font-size:9.5px;color:#64748b}.managedAssetHeader>b{font-size:13px;white-space:nowrap}.managedAssetFacts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin:6px 0}.managedAssetFacts>span{padding:5px 7px;border-radius:8px;background:#f8fafc}.managedAssetFacts small{display:block;font-size:8px;color:#64748b}.managedAssetFacts b{display:block;font-size:10px;margin-top:1px}.consumerExplorerList,.flexLoadList{display:grid;gap:7px}
       .operationalPlanningPage .productStory{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;padding:10px 12px;margin-bottom:7px}.operationalPlanningPage .productStoryCopy>small{font-size:8px}.operationalPlanningPage .productStoryCopy h2{font-size:14px;margin:1px 0}.operationalPlanningPage .productStoryCopy p{font-size:10px;margin:2px 0}.operationalPlanningPage .productStoryRecommendation{display:none}.operationalPlanningPage .productStoryActions{align-self:center}
+      .energyFinanceHandoff textarea,.energyFinanceHandoff input[type="text"]{min-width:0;width:100%;box-sizing:border-box;font:inherit;padding:8px;border:1px solid var(--divider-color,#dfe7f0);border-radius:8px;background:var(--card-background-color,#fff);color:var(--primary-text-color,#23324a)}.energyFinanceHandoff textarea{resize:vertical}.energyFinanceHandoff input[type="checkbox"]{justify-self:end}
       .settingsTopicPage{display:grid;gap:8px}.compactSettingsBlock{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;padding:11px 14px}.compactSettingsBlock h2{font-size:16px;margin:0}.compactSettingsBlock p{font-size:10px;margin:2px 0 0}.settingsTopicChooser{padding:12px 14px}.settingsTopicHead h2{font-size:16px;margin:0}.settingsTopicHead p{font-size:10px;margin:2px 0 8px}.settingsTopicGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.settingsTopicButton{min-height:62px;text-align:left;padding:9px 10px;border:1px solid #dfe7f0;border-radius:10px;background:#fff;color:#23324a}.settingsTopicButton.active{border-color:#93c5fd;background:#f5f9ff;box-shadow:inset 0 0 0 1px #bfdbfe}.settingsTopicButton b{display:block;font-size:11px}.settingsTopicButton span{display:block;margin-top:3px;font-size:8.5px;line-height:1.25;color:#64748b;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
       .settingsSelectedTopicHead{display:flex;align-items:end;justify-content:space-between;gap:10px;padding:3px 2px}.settingsSelectedTopicHead small{font-size:8px;color:#64748b}.settingsSelectedTopicHead h2{font-size:17px;margin:1px 0}.settingsVariantSelect{display:flex;align-items:center;gap:6px}.settingsVariantSelect span{font-size:9px;color:#64748b}.settingsVariantSelect select{height:34px;border:1px solid #dbe3ee;border-radius:8px;background:#fff;padding:0 8px}.settingsSelectedTopic .strategyTablePanel{margin:0;padding:11px 14px;border-radius:12px}.settingsSelectedTopic .strategyTableHead h2{font-size:15px}.settingsSelectedTopic .strategyTableHead p{font-size:9.5px;margin:2px 0}.settingsSelectedTopic .strategyTableRow{padding:7px 0}.settingsSelectedTopic .strategyColumnHead{display:none}.settingsAdvancedDisclosure{padding:0 12px;margin:0}.settingsAdvancedDisclosure>summary{height:42px;display:flex;align-items:center;font-size:11px;font-weight:700;cursor:pointer}.settingsAdvancedBody{display:grid;gap:8px;padding:0 0 10px}.settingsAdvancedBody h3{font-size:12px;margin:0 0 5px}
       .strategicBehaviorPage{display:grid;gap:8px}.compactStrategicIntro{padding:11px 14px}.compactStrategicIntro small{font-size:8px;color:#64748b}.compactStrategicIntro h2{font-size:16px;margin:2px 0}.compactStrategicIntro p{font-size:10px;line-height:1.35;margin:2px 0}.strategicBehaviorGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.strategicBehaviorCard{padding:11px 13px}.strategicBehaviorCard h2{font-size:14px;margin:0 0 5px}.strategicBehaviorRows{display:grid}.strategicBehaviorRow{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px;border-top:1px solid #edf1f5}.strategicBehaviorRow:first-child{border-top:0}.strategicBehaviorRow span{font-size:9.5px;color:#52637a}.strategicBehaviorRow b{font-size:10px;text-align:right}
@@ -6718,6 +7377,8 @@
         this.mountGasStatisticsGraph();
         this.mountEnergyHistoryGraphs();
         this.mountPowerFlowCard();
+        this.mountCoreFinanceCard();
+        this.mountCoreContextCards();
         if (viewport) queueMicrotask(() => window.scrollTo(viewport.x, viewport.y));
         return;
       }
@@ -6731,6 +7392,8 @@
       this.mountGasStatisticsGraph();
       this.mountEnergyHistoryGraphs();
       this.mountPowerFlowCard();
+      this.mountCoreFinanceCard();
+      this.mountCoreContextCards();
       const tabs = this.shadowRoot.querySelector('.navItems');
       if (tabs) {
         tabs.scrollLeft = this.navScrollLeft || 0;

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "product": "rhi_energy",
-  "version": "0.15.144",
+  "version": "0.15.145",
   "source_manifest_schema": 1,
   "bundle_filename": "rhi-energy-ux.js",
   "assets_root": "assets",
@@ -9,7 +9,7 @@
     "energy",
     "heroes"
   ],
-  "runtime_sha256": "eb9feb5bea85ef8c1ed9e57d11518d0730b8f29ccaa7190696bff43969ef0a7b",
+  "runtime_sha256": "76bc4c6346aaab6e72a755582190aeb4d4f2950b41965908de3ada7ac96a8cf2",
   "files": [
     {
       "path": "assets/energy/battery_system_4_towers.webp",
@@ -198,13 +198,13 @@
     },
     {
       "path": "rhi-energy-ux.js",
-      "bytes": 969714,
-      "sha256": "eb9feb5bea85ef8c1ed9e57d11518d0730b8f29ccaa7190696bff43969ef0a7b"
+      "bytes": 1038331,
+      "sha256": "76bc4c6346aaab6e72a755582190aeb4d4f2950b41965908de3ada7ac96a8cf2"
     },
     {
       "path": "rhi-energy-ux.js.sha256",
       "bytes": 83,
-      "sha256": "f6ddbe01f275e3f5c6982fd77e6413a8408da390801b80be4902c80f527b07a9"
+      "sha256": "ed0f3665510b74d6bff7ca95565803ef85798989913c797de991abda9f475e7d"
     }
   ]
 }

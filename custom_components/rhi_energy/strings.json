@@ -20,7 +20,8 @@
           "strategy": "Strategy & priorities",
           "metering": "Metering view",
           "planner": "Planning optimizer",
-          "frontend": "Dashboard card"
+          "frontend": "Dashboard card",
+          "local_yaml": "Energy settings / Expert YAML"
         }
       },
       "pricing": {
@@ -43,7 +44,8 @@
           "solar": "Solar",
           "grid": "Grid",
           "ev_charging": "EV charging",
-          "resilience": "Resilience"
+          "resilience": "Resilience",
+          "battery_capabilities": "Battery equipment specifications"
         }
       },
       "home": {
@@ -82,7 +84,9 @@
         "description": "Configure when grid energy may support the home battery and flexible loads.",
         "data": {
           "home_battery_policy": "Home battery grid policy",
-          "flexible_load_policy": "Flexible-load grid policy"
+          "flexible_load_policy": "Flexible-load grid policy",
+          "import_capacity_limit": "Site import limit (kW)",
+          "export_capacity_limit": "Site export limit (kW)"
         }
       },
       "ev_charging": {
@@ -117,9 +121,13 @@
         "description": "Choose the active planner here, or configure an external provider connection. The built-in RHI Deterministic planner needs no connection; an external connection does not imply execution approval.",
         "menu_options": {
           "planner_selection": "Active planner (RHI Deterministic / configured provider)",
+          "core_planning_publication": "Core Planning activity publication (read-only)",
           "emhass": "EMHASS connection (read-only until qualified)",
           "haeo": "HAEO integration binding (adapter not qualified)",
-          "akkudoktor_eos": "Akkudoktor EOS endpoint (adapter not qualified)"
+          "akkudoktor_eos": "Akkudoktor EOS endpoint (adapter not qualified)",
+          "core_finance_forecast": "Core Finance connection",
+          "core_finance_yaml": "Core Finance expert YAML",
+          "planner_yaml": "Planning Expert YAML"
         }
       },
       "emhass": {
@@ -146,6 +154,13 @@
           "timeout_seconds": "Request timeout (seconds)"
         }
       },
+      "core_planning_publication": {
+        "title": "Core Planning activity publication (read-only)",
+        "description": "Publish this Energy optimizer's read-only activities to the independent Core Planning product only after its existing Basic publisher has been retired or excluded. This never grants Core a physical execution action.",
+        "data": {
+          "core_planning_activity_publication": "Publish Energy activities to Core Planning"
+        }
+      },
       "planner_selection": {
         "title": "Energy Planning › Active planner",
         "description": "RHI Deterministic is always available to select and needs no connection. Other providers only appear after configuration or when already selected. An unqualified or unavailable selected provider keeps execution on HOLD; the independent deterministic baseline remains visible.",
@@ -159,6 +174,90 @@
         "data": {
           "enable_ux": "Enable bundled Energy UX"
         }
+      },
+      "core_finance_forecast": {
+        "title": "Core Finance connection",
+        "description": "Publish complete, future grid import/export energy forecasts as kWh evidence for Core Finance. Use the exact site ID configured in Core Finance. Enable only after retiring the equivalent Basic forecast source; Core Finance alone values intervals and retains its ledger. Both planners can use Core Finance interval import and export tariffs independently of forecast publication. Local pricing remains the fallback if the service is unavailable.",
+        "data": {
+          "core_finance_forecast_publication": "Publish qualified kWh forecast to Core Finance",
+          "core_finance_forecast_site_id": "Core Finance site ID",
+          "core_finance_optimizer_tariffs": "Use Core Finance import/export tariffs in both planners (EUR)"
+        }
+      },
+      "battery_capabilities": {
+        "title": "Battery equipment specifications",
+        "description": "Select an existing physical battery.",
+        "data": {
+          "battery": "Battery"
+        }
+      },
+      "battery_capability": {
+        "title": "Battery equipment specifications",
+        "description": "Enter the installed equipment's documented values. Leave unknown values unset. These settings constrain planning only; they do not configure hardware.",
+        "data": {
+          "soc_max_pct": "Maximum operating SoC (%)",
+          "charge_efficiency_pct": "Charge efficiency (%)",
+          "discharge_efficiency_pct": "Discharge efficiency (%)",
+          "planning_charge_limit_kw": "Planning charge limit (kW)",
+          "planning_discharge_limit_kw": "Planning discharge limit (kW)"
+        }
+      },
+      "core_finance_yaml": {
+        "title": "Core Finance expert YAML",
+        "description": "Edit only the shown Finance handoff settings. Keep the revision unchanged. Omitted settings remain unchanged. No physical commands or other configuration changes.",
+        "data": {
+          "yaml_text": "Scoped YAML"
+        }
+      },
+      "core_finance_review": {
+        "title": "Review Finance connection",
+        "description": "Review the changes before saving. These settings do not register meters or execute hardware. Changes: {changes}",
+        "data": {
+          "confirm": "Confirm and save"
+        }
+      },
+      "local_yaml": {
+        "title": "Scoped Energy settings",
+        "description": "Select one existing group and the editor. Only Energy-owned settings are included. Technical source selection and physical actions remain with their owners.",
+        "data": {
+          "scope": "Settings group",
+          "editor": "Editor"
+        }
+      },
+      "local_yaml_document": {
+        "title": "Scoped Energy YAML",
+        "description": "Edit the exported group only. Keep its revision and group key unchanged. Omitted values remain unchanged. No hardware commands.",
+        "data": {
+          "yaml_text": "Scoped YAML"
+        }
+      },
+      "local_configuration_review": {
+        "title": "Review Energy settings",
+        "description": "Review the changes before saving together. Changes: {changes}",
+        "data": {
+          "confirm": "Confirm and save"
+        }
+      },
+      "planner_review": {
+        "title": "Review planner configuration",
+        "description": "Review the exact changes before saving. No configuration is saved or hardware commanded before confirmation. Changes: {changes}",
+        "data": {
+          "confirm": "Confirm and save"
+        }
+      },
+      "planner_yaml": {
+        "title": "Planning Expert YAML",
+        "description": "Choose one existing planning scope. Only fields in this scope can be edited; no hardware commands are sent.",
+        "data": {
+          "scope": "Planning scope"
+        }
+      },
+      "planner_yaml_document": {
+        "title": "Edit planner YAML",
+        "description": "Edit only the selected scope and retain its revision. Omitted values remain unchanged. Review before saving.",
+        "data": {
+          "yaml_text": "Scoped YAML document"
+        }
       }
     },
     "error": {
@@ -171,7 +270,11 @@
     },
     "abort": {
       "canonical_configuration_unavailable": "Energy configuration is not available yet. Wait until the Energy runtime is ready and open Configure again.",
-      "haeo_config_entry_missing": "No HAEO integration is installed. Install and configure HAEO before creating the Energy planner connection."
+      "haeo_config_entry_missing": "No HAEO integration is installed. Install and configure HAEO before creating the Energy planner connection.",
+      "stale_finance_configuration": "Finance connection settings changed while editing. Reopen Configure and review the current values.",
+      "stale_local_configuration": "Settings changed or the selected scope is no longer available. Reopen Configure to review the current values.",
+      "local_configuration_unconfirmed": "The settings could not be saved or their authoritative readback could not be confirmed. Reopen Configure to check the actual values.",
+      "stale_planner_configuration": "Planner settings or the selected connection changed. Reopen Configure and review the current values."
     }
   },
   "title": "Robotix Energy"

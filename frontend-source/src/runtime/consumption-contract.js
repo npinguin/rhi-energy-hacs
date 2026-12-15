@@ -5,7 +5,7 @@ function readLiveConsumptionContract(gateway) {
   // There is no canonical logical object of class site_consumption: reading a
   // property for that imaginary class always produced '—' despite 1.865 kW
   // of valid producer-owned site balance in runtime diagnostics.
-  const siteMetric=readNativeEnergyMetric(gateway?.host?.hass || {},'site_consumption_power_kw');
+  const siteMetric=readNativeEnergyMetric(gateway?.host?.hass || {},'site_consumption_power_kw',gateway?.host?.canonicalIndex);
   const site=Object.freeze({
     number:siteMetric.available === true ? Number(siteMetric.value) : null,
     health:siteMetric.available === true ? 'AVAILABLE' : 'UNAVAILABLE',
@@ -14,7 +14,7 @@ function readLiveConsumptionContract(gateway) {
   // Home consumption is published as a dedicated native HA metric by Energy.
   // Do not treat a second property-path guess as fallback or recompute it from
   // solar/grid/battery flows. The producer's availability is authoritative.
-  const homeMetric=readNativeEnergyMetric(gateway?.host?.hass || {},'home_consumption_power_kw');
+  const homeMetric=readNativeEnergyMetric(gateway?.host?.hass || {},'home_consumption_power_kw',gateway?.host?.canonicalIndex);
   const home=Object.freeze({
     number:homeMetric.available ? Number(homeMetric.value) : null,
     health:homeMetric.available ? 'AVAILABLE' : 'UNAVAILABLE',
@@ -23,7 +23,7 @@ function readLiveConsumptionContract(gateway) {
   // Flexible power is independently published by the backend, if present.
   // This aggregate must also come from Energy-owned evidence, never a
   // frontend sum over charger objects, vehicles or requested setpoints.
-  const flexibleMetric=readNativeEnergyMetric(gateway?.host?.hass || {},'flexible_loads_power_kw');
+  const flexibleMetric=readNativeEnergyMetric(gateway?.host?.hass || {},'flexible_loads_power_kw',gateway?.host?.canonicalIndex);
   const flexible=Object.freeze({
     number:flexibleMetric.available === true ? Number(flexibleMetric.value) : null,
     health:flexibleMetric.available === true ? 'AVAILABLE' : 'UNAVAILABLE',

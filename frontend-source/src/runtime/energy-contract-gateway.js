@@ -8,8 +8,8 @@ function createEnergyContractGateway(host) {
     state,attrs,
     canonicalProperty:(assetId,propertyKey)=>host?.canonicalIndex?.row(assetId,propertyKey) || null,
     canonicalObject:assetId=>host?.canonicalIndex?.object(assetId) || null,
-    nativeMetric:key=>host?.nativeMetric?.(key) || readNativeEnergyMetric(host?.hass || {},key),
-    nativePlanningTotals:id=>host?.nativePlanningTotals?.(id) || readNativeEnergyPlanningTotals(host?.hass || {},id),
+    nativeMetric:key=>host?.nativeMetric?.(key) || readNativeEnergyMetric(host?.hass || {},key,host?.canonicalIndex),
+    nativePlanningTotals:id=>host?.nativePlanningTotals?.(id) || readNativeEnergyPlanningTotals(host?.hass || {},id,host?.canonicalIndex),
     nativePlanningHorizon:id=>host?.nativePlanningHorizon?.(id) || {available:false,details:null}
   });
 }

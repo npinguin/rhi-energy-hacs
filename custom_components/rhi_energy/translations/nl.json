@@ -20,7 +20,8 @@
           "strategy": "Strategie en prioriteiten",
           "metering": "Meetgegevens",
           "planner": "Planningsoptimalisatie",
-          "frontend": "Dashboardkaart"
+          "frontend": "Dashboardkaart",
+          "local_yaml": "Energy-instellingen / Expert YAML"
         }
       },
       "pricing": {
@@ -43,7 +44,8 @@
           "solar": "Zonne-energie",
           "grid": "Elektriciteitsnet",
           "ev_charging": "Elektrisch laden",
-          "resilience": "Veerkracht"
+          "resilience": "Veerkracht",
+          "battery_capabilities": "Batterijspecificaties"
         }
       },
       "home": {
@@ -82,7 +84,9 @@
         "description": "Bepaal wanneer netstroom de thuisbatterij en flexibele verbruikers mag ondersteunen.",
         "data": {
           "home_battery_policy": "Netbeleid thuisbatterij",
-          "flexible_load_policy": "Netbeleid flexibele verbruikers"
+          "flexible_load_policy": "Netbeleid flexibele verbruikers",
+          "import_capacity_limit": "Importlimiet aansluiting (kW)",
+          "export_capacity_limit": "Exportlimiet aansluiting (kW)"
         }
       },
       "ev_charging": {
@@ -117,9 +121,13 @@
         "description": "Kies de actieve planner of configureer een externe verbinding. De ingebouwde RHI Deterministic-planner heeft geen verbinding nodig; een verbinding alleen staat uitvoering niet toe.",
         "menu_options": {
           "planner_selection": "Actieve planner (RHI Deterministic / geconfigureerde provider)",
+          "core_planning_publication": "Energy-activiteiten naar Core Planning (alleen-lezen)",
           "emhass": "EMHASS-verbinding (alleen lezen tot validatie)",
           "haeo": "HAEO-integratie (adapter nog niet gevalideerd)",
-          "akkudoktor_eos": "Akkudoktor EOS-eindpunt (adapter nog niet gevalideerd)"
+          "akkudoktor_eos": "Akkudoktor EOS-eindpunt (adapter nog niet gevalideerd)",
+          "core_finance_forecast": "Core Finance-koppeling",
+          "core_finance_yaml": "Core Finance expert-YAML",
+          "planner_yaml": "Planning Expert-YAML"
         }
       },
       "emhass": {
@@ -146,6 +154,13 @@
           "timeout_seconds": "Time-out aanvraag (seconden)"
         }
       },
+      "core_planning_publication": {
+        "title": "Energy-activiteiten naar Core Planning (alleen-lezen)",
+        "description": "Schakel pas in nadat de overeenkomstige Basic-publicatie is uitgeschakeld of uitgesloten. Core Planning krijgt geen fysieke bediening of tweede planningsengine.",
+        "data": {
+          "core_planning_activity_publication": "Publiceer Energy-activiteiten naar Core Planning"
+        }
+      },
       "planner_selection": {
         "title": "Energy Planning › Actieve planner",
         "description": "RHI Deterministic is altijd beschikbaar zonder verbinding. Andere providers verschijnen na configuratie of eerdere selectie. Een onbeschikbare of niet-gevalideerde provider houdt uitvoering op HOLD; de onafhankelijke basisplanning blijft zichtbaar.",
@@ -159,6 +174,90 @@
         "data": {
           "enable_ux": "Gebundelde Energy UX inschakelen"
         }
+      },
+      "core_finance_forecast": {
+        "title": "Core Finance-koppeling",
+        "description": "Publiceer alleen volledige toekomstige netafname- en injectieprognoses in kWh. Gebruik exact dezelfde site-ID als in Core Finance. Pas inschakelen nadat de overeenkomstige Basic-bron is uitgeschakeld. Core Finance blijft eigenaar van waardering en grootboek. Beide planners kunnen de afname- en injectietarieven van Core Finance per interval gebruiken, onafhankelijk van prognosepublicatie. Bij onbereikbaarheid blijven lokale tarieven de terugvaloptie.",
+        "data": {
+          "core_finance_forecast_publication": "Publiceer gekwalificeerde kWh-prognose naar Core Finance",
+          "core_finance_forecast_site_id": "Site-ID van Core Finance",
+          "core_finance_optimizer_tariffs": "Gebruik Core Finance-afname- en injectietarieven in beide planners (EUR)"
+        }
+      },
+      "battery_capabilities": {
+        "title": "Batterijspecificaties",
+        "description": "Selecteer een bestaande fysieke batterij.",
+        "data": {
+          "battery": "Batterij"
+        }
+      },
+      "battery_capability": {
+        "title": "Batterijspecificaties",
+        "description": "Voer de gedocumenteerde specificaties van de geïnstalleerde apparatuur in. Laat onbekende waarden leeg. Deze instellingen begrenzen alleen de planning; ze wijzigen de hardware niet.",
+        "data": {
+          "soc_max_pct": "Maximale operationele SoC (%)",
+          "charge_efficiency_pct": "Laadefficiëntie (%)",
+          "discharge_efficiency_pct": "Ontlaadefficiëntie (%)",
+          "planning_charge_limit_kw": "Laadlimiet planning (kW)",
+          "planning_discharge_limit_kw": "Ontlaadlimiet planning (kW)"
+        }
+      },
+      "core_finance_yaml": {
+        "title": "Core Finance expert-YAML",
+        "description": "Bewerk uitsluitend de getoonde Finance-koppeling. Behoud de revisie. Weggelaten instellingen blijven ongewijzigd. Geen fysieke opdrachten of andere configuratiewijzigingen.",
+        "data": {
+          "yaml_text": "Afgebakende YAML"
+        }
+      },
+      "core_finance_review": {
+        "title": "Finance-koppeling nakijken",
+        "description": "Controleer de wijzigingen vóór het opslaan. Deze instellingen registreren geen meters en sturen geen hardware. Wijzigingen: {changes}",
+        "data": {
+          "confirm": "Bevestigen en opslaan"
+        }
+      },
+      "local_yaml": {
+        "title": "Afgebakende Energy-instellingen",
+        "description": "Selecteer één bestaande groep en de editor. Alleen Energy-instellingen zijn opgenomen. Technische bronselectie en fysieke acties blijven bij hun eigenaar.",
+        "data": {
+          "scope": "Instellingengroep",
+          "editor": "Editor"
+        }
+      },
+      "local_yaml_document": {
+        "title": "Afgebakende Energy-YAML",
+        "description": "Bewerk uitsluitend de geëxporteerde groep. Behoud de revisie en groepssleutel. Weggelaten waarden blijven ongewijzigd. Geen hardwareopdrachten.",
+        "data": {
+          "yaml_text": "Afgebakende YAML"
+        }
+      },
+      "local_configuration_review": {
+        "title": "Energy-instellingen nakijken",
+        "description": "Controleer de wijzigingen vóór ze samen worden opgeslagen. Wijzigingen: {changes}",
+        "data": {
+          "confirm": "Bevestigen en opslaan"
+        }
+      },
+      "planner_review": {
+        "title": "Plannerconfiguratie nakijken",
+        "description": "Controleer de exacte wijzigingen vóór het opslaan. Voor bevestiging worden geen instellingen opgeslagen of hardware aangestuurd. Wijzigingen: {changes}",
+        "data": {
+          "confirm": "Bevestigen en opslaan"
+        }
+      },
+      "planner_yaml": {
+        "title": "Planning Expert-YAML",
+        "description": "Kies één bestaande planningsscope. Alleen velden binnen deze scope kunnen worden gewijzigd; er worden geen hardwareopdrachten verstuurd.",
+        "data": {
+          "scope": "Planningsscope"
+        }
+      },
+      "planner_yaml_document": {
+        "title": "Planner-YAML bewerken",
+        "description": "Bewerk alleen de gekozen scope en behoud de revisie. Weggelaten waarden blijven ongewijzigd. Controleer vóór het opslaan.",
+        "data": {
+          "yaml_text": "Afgebakend YAML-document"
+        }
       }
     },
     "error": {
@@ -171,7 +270,11 @@
     },
     "abort": {
       "canonical_configuration_unavailable": "De Energy-configuratie is nog niet beschikbaar. Open Configureren opnieuw zodra de runtime klaar is.",
-      "haeo_config_entry_missing": "Er is geen HAEO-integratie geïnstalleerd. Installeer en configureer HAEO voordat je de Energy-plannerverbinding maakt."
+      "haeo_config_entry_missing": "Er is geen HAEO-integratie geïnstalleerd. Installeer en configureer HAEO voordat je de Energy-plannerverbinding maakt.",
+      "stale_finance_configuration": "De Finance-koppeling is gewijzigd tijdens het bewerken. Open Configureren opnieuw en controleer de huidige waarden.",
+      "stale_local_configuration": "Instellingen zijn gewijzigd of de geselecteerde groep is niet meer beschikbaar. Open Configureren opnieuw.",
+      "local_configuration_unconfirmed": "Opslag of gezaghebbende uitlezing van de instellingen kon niet worden bevestigd. Open Configureren opnieuw om de werkelijke waarden te controleren.",
+      "stale_planner_configuration": "De plannerinstellingen of gekozen koppeling zijn gewijzigd. Open Configureren opnieuw en controleer de huidige waarden."
     }
   },
   "title": "Robotix Energy"

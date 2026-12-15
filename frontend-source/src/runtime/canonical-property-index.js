@@ -136,6 +136,25 @@ function canonicalEnergyPropertyRow(entityId, state) {
   });
 }
 
+// Native non-property publications consumed by the same dashboard. This is
+// a subscription predicate, not a second semantic model or provider resolver.
+function isNativeEnergySubscription(id,state) {
+  const a=state?.attributes || {};
+  const contract=a.canonical_contract;
+  if (a.contract_id === 'RHI_VISUAL_ASSET_REGISTRY_V2' ||
+      contract === 'RHI_ENERGY_CANONICAL_COMMAND_V1' ||
+      id === 'sensor.rhi_energy_release') return true;
+  if (id.startsWith('select.') &&
+      ['RHI_ENERGY_PLANNER_PROVIDER_CATALOG_V1','RHI_ENERGY_PLANNING_RESOLUTION_V1'].includes(contract) &&
+      a.write_authority === 'rhi_energy.config_entry.options') return true;
+  if (a.canonical_source !== 'rhi_energy.runtime') return false;
+  return !!String(a.metric_key || '').trim() ||
+    ['RHI_ENERGY_PLANNING_HORIZON_V1','RHI_ENERGY_BASELINE_PLANNING_HORIZON_V1'].includes(contract) ||
+    (a.publisher === 'rhi_energy' && (
+      a.contract_id === 'RHI_ENERGY_METERING_PERIOD_V1' ||
+      ['ENERGY_CANONICAL_RETROSPECTIVE_V1','RHI_ENERGY_PLANNER_PROVIDER_CATALOG_V1'].includes(contract)));
+}
+
 class EnergyCanonicalPropertyIndex {
   constructor(hass = {}) {
     this.byEntity = new Map();
@@ -148,7 +167,9 @@ class EnergyCanonicalPropertyIndex {
     this.bySurface = new Map();
     this.byFamily = new Map();
     this.stateRefs = new Map();
-    this._stateCount = 0;
+    this.nativeStateRefs = new Map();
+    this.structureChanged = false;
+    this.nativeChanged = false;
     this._hassRef = null;
     this.discover(hass);
   }
@@ -179,10 +200,11 @@ class EnergyCanonicalPropertyIndex {
     this.bySurface.clear();
     this.byFamily.clear();
     this.stateRefs.clear();
+    this.nativeStateRefs.clear();
     const states = hass?.states || {};
     this._hassRef = hass;
-    this._stateCount = Object.keys(states).length;
     for (const [entityId,state] of Object.entries(states)) {
+      if (isNativeEnergySubscription(entityId,state)) this.nativeStateRefs.set(entityId,state);
       this._index(canonicalEnergyPropertyRow(entityId,state),state);
       const object=canonicalEnergyObjectRow(entityId,state);
       if(object){
@@ -196,14 +218,47 @@ class EnergyCanonicalPropertyIndex {
 
   refresh(hass = {}) {
     const states = hass?.states || {};
-    // Entity replacement can preserve the total HA state count; membership must
-    // be checked explicitly or stale canonical rows remain visible.
-    const objectChanged=[...this.objectStates.entries()].some(([id,previous])=>states[id] !== previous) ||
-      Object.entries(states).some(([id,state]) => !this.objectStates.has(id) && canonicalEnergyObjectRow(id,state) !== null);
-    const membershipChanged = [...this.stateRefs.keys()].some(id => !Object.prototype.hasOwnProperty.call(states,id)) ||
-      Object.entries(states).some(([id,state]) =>
-        !this.stateRefs.has(id) && canonicalEnergyPropertyRow(id,state) !== null);
-    if (Object.keys(states).length !== this._stateCount || membershipChanged || objectChanged) {
+    // Only canonical membership or identity changes require discovery.
+    // Ordinary object health/readiness and unrelated HA additions are telemetry,
+    // not new domain structure. Inspect new canonical publishers in one pass.
+    let membershipChanged = [...this.stateRefs.keys(),...this.objectStates.keys()]
+      .some(id => !Object.prototype.hasOwnProperty.call(states,id));
+    this.structureChanged=false;
+    const nativeRefs=new Map();
+    for (const [id,state] of Object.entries(states)) {
+      if (isNativeEnergySubscription(id,state)) nativeRefs.set(id,state);
+      if (membershipChanged) continue;
+      const contract=state?.attributes?.canonical_contract;
+      if ((contract === RHI_ENERGY_CANONICAL_PROPERTY_V2 &&
+           !this.stateRefs.has(id) && canonicalEnergyPropertyRow(id,state)) ||
+          (contract === RHI_ENERGY_CANONICAL_OBJECT_V2 &&
+           !this.objectStates.has(id) && canonicalEnergyObjectRow(id,state))) {
+        membershipChanged=true;
+      }
+    }
+    // A native entity can disappear or lose its contract without a change
+    // to any canonical property. Compare both membership and state refs.
+    this.nativeChanged=nativeRefs.size!==this.nativeStateRefs.size ||
+      [...nativeRefs].some(([id,state])=>this.nativeStateRefs.get(id)!==state);
+    this.nativeStateRefs=nativeRefs;
+    const objectUpdates=[];
+    if (!membershipChanged) {
+      for (const [id,previous] of this.objectStates) {
+        const current=states[id];
+        if (current === previous) continue;
+        const row=canonicalEnergyObjectRow(id,current);
+        const priorId=String(previous?.attributes?.asset_id || '').trim();
+        const before=this.byObject.get(priorId);
+        if (!row || !before || this.ambiguousObjects.has(priorId) ||
+            row.asset_id !== priorId || row.object_class !== before.object_class) {
+          membershipChanged=true;
+          break;
+        }
+        objectUpdates.push([id,current,row]);
+      }
+    }
+    if (membershipChanged) {
+      this.structureChanged=true;
       const before = new Map(this.stateRefs);
       const priorObjects=new Map(this.objectStates);
       this.discover(hass);
@@ -218,7 +273,7 @@ class EnergyCanonicalPropertyIndex {
     // Decide whether a full rebuild is needed before mutating any secondary
     // index. A metadata change in a later entity must not leave earlier rows
     // partially updated, or omit their changes from the invalidation set.
-    const changed = new Set();
+    const changed = new Set(objectUpdates.map(([id])=>id));
     let rebuild = false;
     const updates = [];
     for (const [entityId,previous] of this.stateRefs.entries()) {
@@ -240,8 +295,13 @@ class EnergyCanonicalPropertyIndex {
       updates.push([entityId,current,row]);
     }
     if (rebuild) {
+      this.structureChanged=true;
       this.discover(hass);
       return changed;
+    }
+    for (const [id,current,row] of objectUpdates) {
+      this.byObject.set(row.asset_id,row);
+      this.objectStates.set(id,current);
     }
     for (const [entityId,current,row] of updates) {
       this.byEntity.set(entityId,row);
@@ -265,6 +325,7 @@ class EnergyCanonicalPropertyIndex {
   }
   objectRows(){return [...this.byObject.values()].filter(row=>!this.ambiguousObjects.has(row.asset_id));}
   objectEntityIds(){return [...this.objectStates.keys()];}
+  nativeEntityIds(){return [...this.nativeStateRefs.keys()];}
 
   uniqueProductRows() {
     // Property keys describe semantics, not globally unique physical assets.
@@ -345,12 +406,20 @@ function createEnergyCanonicalPropertyIndex(hass = {}) {
  * Select by backend-published metric_key, not an assumed HA entity_id.
  * Ambiguous/missing/unavailable publication fails closed; zero is preserved.
  */
-function readNativeEnergyMetric(hass = {}, metricKey = '') {
+function readNativeEnergyMetric(hass = {}, metricKey = '', index = null) {
   const key = String(metricKey || '').trim();
-  const matches = Object.entries(hass?.states || {}).filter(([,state]) =>
-    String(state?.attributes?.metric_key || '') === key &&
-    String(state?.attributes?.canonical_source || '') === 'rhi_energy.runtime'
-  );
+  const matches = [];
+  for (const [entityId,state] of index?.nativeStateRefs || Object.entries(hass?.states || {})) {
+    if (String(state?.attributes?.metric_key || '') === key &&
+        String(state?.attributes?.canonical_source || '') === 'rhi_energy.runtime')
+      matches.push([entityId,state]);
+  }
+  return readNativeEnergyMetricMatches(key,matches);
+}
+
+// The same decoder owns validity, units, provenance and ambiguity for both
+// individual metrics and the grouped native horizon read.
+function readNativeEnergyMetricMatches(key,matches) {
   if (!key || matches.length !== 1) return Object.freeze({
     available:false, value:null, entity_id:null,
     reason:matches.length > 1 ? 'duplicate_native_energy_metric' : 'native_energy_metric_not_published'
@@ -393,7 +462,7 @@ function readNativeEnergyMetric(hass = {}, metricKey = '') {
 }
 
 /** Published planning totals only. No frontend total arithmetic or Public V2 fallback. */
-function readNativeEnergyPlanningTotals(hass = {}, horizonId = 'D0') {
+function readNativeEnergyPlanningTotals(hass = {}, horizonId = 'D0', index = null) {
   const horizon=String(horizonId || '').toUpperCase();
   if (!['D0','D1'].includes(horizon)) return Object.freeze({
     available:false,horizon,values:Object.freeze({}),missing:Object.freeze(['unsupported_planning_horizon'])
@@ -401,10 +470,18 @@ function readNativeEnergyPlanningTotals(hass = {}, horizonId = 'D0') {
   const prefix=horizon==='D0' ? 'planning_today_' : 'planning_tomorrow_';
   const fields=['required_kwh','planned_kwh','still_to_plan_kwh',
     'flexible_required_kwh','flexible_planned_kwh','flexible_still_to_plan_kwh'];
+  const matches=new Map(fields.map(field=>[prefix+field,[]]));
+  for (const [entityId,state] of index?.nativeStateRefs || Object.entries(hass?.states || {})) {
+    const attrs=state?.attributes || {};
+    const key=String(attrs.metric_key || '');
+    if (String(attrs.canonical_source || '') === 'rhi_energy.runtime' && matches.has(key))
+      matches.get(key).push([entityId,state]);
+  }
   const values={};
   const missing=[];
   for (const field of fields) {
-    const metric=readNativeEnergyMetric(hass,prefix+field);
+    const key=prefix+field;
+    const metric=readNativeEnergyMetricMatches(key,matches.get(key));
     values[field]=metric;
     if (!metric.available) missing.push(field);
   }

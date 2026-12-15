@@ -9,7 +9,7 @@ from homeassistant.helpers.entity import EntityCategory
 
 from .canonical_device import canonical_device_info
 from .const import DOMAIN
-from .logical_control import logical_asset, logical_property, supported_controls
+from .logical_control import logical_asset, logical_property, supported_controls, require_logical_write_admitted
 
 
 class EnergyLogicalSwitch(SwitchEntity):
@@ -46,17 +46,20 @@ class EnergyLogicalSwitch(SwitchEntity):
         prop = self._property()
         return bool(prop and prop.get("write_supported") is True and prop.get("availability") == "AVAILABLE")
 
+    @property
+    def extra_state_attributes(self):
+        return self._interaction.logical_operation_attributes(
+            f"logical:{self._asset_id}:{self._property_key}")
+
     async def async_turn_on(self, **kwargs) -> None:
-        await self._interaction.write_property(
-            f"logical:{self._asset_id}:{self._property_key}",
-            True,
-        )
+        result = await self._interaction.write_property(
+            f"logical:{self._asset_id}:{self._property_key}", True)
+        require_logical_write_admitted(result)
 
     async def async_turn_off(self, **kwargs) -> None:
-        await self._interaction.write_property(
-            f"logical:{self._asset_id}:{self._property_key}",
-            False,
-        )
+        result = await self._interaction.write_property(
+            f"logical:{self._asset_id}:{self._property_key}", False)
+        require_logical_write_admitted(result)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()

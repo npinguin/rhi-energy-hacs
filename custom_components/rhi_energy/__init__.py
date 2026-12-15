@@ -153,6 +153,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     setup_performance["store_load_ms"] = round((perf_counter() - stage_started) * 1000, 3)
     manager = EnergyBuildManager(hass)
     runtime = EnergyRuntime(hass, store)
+    runtime.planning_cadence.configure_finance_tariffs(
+        entry.options.get("core_finance_optimizer_tariffs"),
+        entry.options.get("core_finance_forecast_site_id"),
+        entry.options.get("emhass_horizon_hours", 24) if entry.options.get("planner_provider") == "emhass" else 0,
+    )
     # A configured vanilla EMHASS service is probed in shadow/read-only mode.
     # The deterministic planner remains authoritative until full native
     # context mapping and optimization result acceptance are complete.

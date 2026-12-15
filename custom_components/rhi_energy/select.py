@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 from .runtime.configuration_write import confirmed_configuration_readback
 from .canonical_device import canonical_device_info
 from .const import DOMAIN
-from .logical_control import logical_asset, logical_property, source_state, supported_controls
+from .logical_control import logical_asset, logical_property, source_state, supported_controls, require_logical_write_admitted
 from .v2_configuration import configuration_device_info, canonical_configuration_row, canonical_editable_rows, canonical_configuration_entity_attributes
 
 
@@ -55,11 +55,15 @@ class EnergyLogicalSelect(SelectEntity):
         prop = self._property()
         return bool(prop and prop.get("write_supported") is True and prop.get("availability") == "AVAILABLE")
 
+    @property
+    def extra_state_attributes(self):
+        return self._interaction.logical_operation_attributes(
+            f"logical:{self._asset_id}:{self._property_key}")
+
     async def async_select_option(self, option: str) -> None:
-        await self._interaction.write_property(
-            f"logical:{self._asset_id}:{self._property_key}",
-            option,
-        )
+        result = await self._interaction.write_property(
+            f"logical:{self._asset_id}:{self._property_key}", option)
+        require_logical_write_admitted(result)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()

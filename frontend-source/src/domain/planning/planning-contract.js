@@ -48,9 +48,24 @@
     const previewOnly=!!published && (published!==effectivePublished || published.available!==true);
     const horizonDetails=published?.details || {};
     const publicationMetadata = nativeHorizon?.metadata || {};
+    const totals=reader=>Object.fromEntries(Object.entries(planningObject(reader?.values)).map(([key,row])=>{
+      // A source's AVAILABLE flag is not proof of a numeric value. Number(null),
+      // Number('') and Number(true) would otherwise invent 0/1 kWh in the UI.
+      const candidate = row?.available===true && typeof row.value!=='boolean'
+        ? asNumber(row.value) : null;
+      return [key, typeof candidate==='number' && Number.isFinite(candidate)
+        ? candidate : null];
+    }));
+    const mandatory=['required_kwh','planned_kwh','still_to_plan_kwh',
+      'flexible_required_kwh','flexible_planned_kwh','flexible_still_to_plan_kwh'];
+    const selectedTotals=totals(selected);
+    const missingMetrics=mandatory.filter(key=>selectedTotals[key]===null
+      || selectedTotals[key]===undefined || !Number.isFinite(selectedTotals[key]));
+    const metricsComplete=selected.available===true && missingMetrics.length===0;
+
     // Native numeric totals remain available as measurement evidence but never
     // authorize an effective schedule without one quality-complete horizon.
-    const effectiveAvailable = selected.available===true && effectivePublished?.available===true;
+    const effectiveAvailable = metricsComplete && effectivePublished?.available===true;
     const publicationStatus = effectiveAvailable ? 'AVAILABLE' :
       published ? 'INCOMPLETE' : nativeHorizon?.status || 'UNAVAILABLE';
     const requestedProvider=String(publicationMetadata.requested_provider||'');
@@ -59,8 +74,6 @@
     const planningAssets = published && Array.isArray(horizonDetails.planning_assets)
       ? horizonDetails.planning_assets : [];
 
-    const totals=reader=>Object.fromEntries(Object.entries(reader.values).map(([key,row])=>
-      [key,row.available ? Number(row.value) : null]));
     // Preserve native producer semantics.  Numeric KPI projections are not a
     // substitute for the horizon's Supply / Demand / Balance publication.
     // A deterministic baseline remains visibly preview-only and cannot grant
@@ -71,18 +84,19 @@
       demand:planningObject(horizonDetails.demand),
       balance:planningObject(horizonDetails.balance),
       known_demand_projection:planningObject(horizonDetails.known_demand_projection),
+      specialist_outlook:planningObject(horizonDetails.specialist_outlook),
       mode:planningObject(horizonDetails.mode),
       quality:planningObject(horizonDetails.quality)
     });
     const horizon=Object.freeze({
       horizon_id:normalized,
-      ...totals(selected),
+      ...selectedTotals,
       summary:nativeSummary,
       status:publicationStatus,
       quality:Object.freeze({availability:publicationStatus,
-        missing:selected.missing,
+        missing:[...(selected.missing||[]),...missingMetrics],
         effective_horizon:effectiveAvailable,
-        metrics_available:selected.available===true})
+        metrics_available:metricsComplete})
     });
     const todayTotals=totals(today),tomorrowTotals=totals(tomorrow),
       dayAfterTotals=totals(dayAfter);
@@ -90,8 +104,8 @@
       entityId:null,
       contractVersion:'ENERGY_NATIVE_PLANNING',
       available:effectiveAvailable,
-      totalsAvailable:selected.available===true,
-      provisionalTotals:selected.available===true&&!effectiveAvailable,
+      totalsAvailable:metricsComplete,
+      provisionalTotals:metricsComplete&&!effectiveAvailable,
       previewOnly,previewSource:published===baseline?'rhi_deterministic_baseline':previewOnly?'incomplete_effective':'effective',
       published:nativeHorizon?.published===true||!!published,
       publicationStatus,

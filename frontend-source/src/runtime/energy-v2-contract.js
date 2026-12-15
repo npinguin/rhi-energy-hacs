@@ -4,6 +4,7 @@
 function readEnergyCanonicalProduct(gateway) {
   const index=gateway?.host?.canonicalIndex;
   const hass=gateway?.host?.hass || {};
+  const nativeStates=index?.nativeStateRefs || Object.entries(hass.states || {});
   const propertyRows=index?.productRows?.() || [];
   const ids=new Set();
   const byId=new Map();
@@ -116,7 +117,7 @@ function readEnergyCanonicalProduct(gateway) {
   const horizons={},planningObjects=[];
   for(const id of ['D0','D1']) {
     const native=typeof gateway.host?.nativePlanningTotals==='function'
-      ? gateway.host.nativePlanningTotals(id) : readNativeEnergyPlanningTotals(hass,id);
+      ? gateway.host.nativePlanningTotals(id) : readNativeEnergyPlanningTotals(hass,id,index);
     const detail=typeof gateway.host?.nativePlanningHorizon==='function'
       ? gateway.host.nativePlanningHorizon(id):null;
     const attrs=detail?.published === true && detail.details ? detail.details : {};
@@ -150,7 +151,7 @@ function readEnergyCanonicalProduct(gateway) {
   // Period-integrated Metering is a distinct producer-owned HA contract.
   // Do not integrate instantaneous kW, guess periods or revive Public V2.
   const meteringPeriods={},meteringConflicts=new Set();
-  for(const [entityId,state] of Object.entries(hass.states || {})) {
+  for(const [entityId,state] of nativeStates) {
     const a=state?.attributes || {};
     // HA may retain attributes after a native producer has become unavailable.
     // Do not revive an invalid period or its old financial value.
@@ -170,7 +171,24 @@ function readEnergyCanonicalProduct(gateway) {
       summary:Object.freeze({measured:Object.freeze({...measured}),
         quality:Object.freeze({...a.summary?.quality || {}}),
         cost:Object.freeze({...a.summary?.cost || {}})}),
-      flexible_assets_kwh:Object.freeze({...a.flexible_assets_kwh || {}}),
+      // Older publishers did not prove physical vehicle attribution. Retain
+      // their detail for migration/history, never promote it to measured detail.
+      flexible_assets_kwh:Object.freeze({...(
+        ['OK','PARTIAL','UNKNOWN'].includes(a.flexible_attribution_quality) &&
+        a.flexible_assets_kwh && typeof a.flexible_assets_kwh === 'object' &&
+        !Array.isArray(a.flexible_assets_kwh) ? a.flexible_assets_kwh : {})}),
+      legacy_flexible_assets_kwh:Object.freeze({...(
+        a.legacy_flexible_assets_kwh && typeof a.legacy_flexible_assets_kwh === 'object' &&
+        !Array.isArray(a.legacy_flexible_assets_kwh) ? a.legacy_flexible_assets_kwh :
+        !['OK','PARTIAL','UNKNOWN'].includes(a.flexible_attribution_quality) &&
+        a.flexible_assets_kwh && typeof a.flexible_assets_kwh === 'object' &&
+        !Array.isArray(a.flexible_assets_kwh) ? a.flexible_assets_kwh : {})}),
+      legacy_flexible_total_kwh: a.legacy_flexible_total_kwh ??
+        (!['OK','PARTIAL','UNKNOWN'].includes(a.flexible_attribution_quality) ?
+          measured.flexible_loads_energy_in_kwh ?? null : null),
+      unattributed_flexible_kwh:a.unattributed_flexible_kwh ?? null,
+      flexible_attribution_quality:['OK','PARTIAL','UNKNOWN'].includes(a.flexible_attribution_quality) ?
+        a.flexible_attribution_quality : 'UNKNOWN',
       field_quality:Object.freeze({...a.field_quality || {}}),
       field_coverage_seconds:Object.freeze({...a.field_coverage_seconds || {}}),
       baseline_reset_required:a.baseline_reset_required === true,
@@ -189,7 +207,7 @@ function readEnergyCanonicalProduct(gateway) {
   // genuine PENDING/WAITING statuses and producer-owned prerequisites.
   let retrospective=null;
   let retrospectiveCount=0;
-  for(const [entityId,state] of Object.entries(hass.states || {})) {
+  for(const [entityId,state] of nativeStates) {
     const a=state?.attributes || {};
     if(a.canonical_contract !== 'ENERGY_CANONICAL_RETROSPECTIVE_V1' ||
        a.canonical_source !== 'rhi_energy.runtime' || a.publisher !== 'rhi_energy') continue;
@@ -209,7 +227,7 @@ function readEnergyCanonicalProduct(gateway) {
   // Exact planner selection/status is a native Energy entity, not an
   // inference from a baseline or a favorable planning metric.
   let plannerStatus=null,plannerPublishers=0;
-  for(const [entityId,state] of Object.entries(hass.states || {})) {
+  for(const [entityId,state] of nativeStates) {
     const a=state?.attributes || {};
     if(a.canonical_contract !== 'RHI_ENERGY_PLANNER_PROVIDER_CATALOG_V1' ||
        a.canonical_source !== 'rhi_energy.runtime' || a.publisher !== 'rhi_energy') continue;
@@ -228,7 +246,7 @@ function readEnergyCanonicalProduct(gateway) {
   if(plannerPublishers!==1) plannerStatus=null;
   // Every period is published independently by Energy, including its own
   // priced-interval proof. Do not calculate profit from cost/revenue in UX.
-  const nativeValue=readNativeEnergyMetric(hass,'net_financial_result_eur');
+  const nativeValue=readNativeEnergyMetric(hass,'net_financial_result_eur',index);
   const period=nativeValue?.period || null;
   const financialPeriods={};
   for(const [id,row] of Object.entries(meteringPeriods)) {
@@ -240,6 +258,16 @@ function readEnergyCanonicalProduct(gateway) {
     financialPeriods[id]=Object.freeze({
       entity_id:row.entity_id,period_id:id,available:valid,
       net_financial_result_eur:valid ? cost.net_financial_result_eur : null,
+      // Finance-owned valuation is not reconstructed from raw grid power or
+      // from tariffs in the browser. Preserve the exact separately qualified
+      // producer monetary components with the already admitted period proof.
+      import_cost_eur:valid && typeof cost.import_cost_eur === 'number'
+        && Number.isFinite(cost.import_cost_eur) ? cost.import_cost_eur : null,
+      export_revenue_eur:valid && typeof cost.export_revenue_eur === 'number'
+        && Number.isFinite(cost.export_revenue_eur) ? cost.export_revenue_eur : null,
+      net_energy_cost_eur:valid && typeof cost.net_energy_cost_eur === 'number'
+        && Number.isFinite(cost.net_energy_cost_eur) ? cost.net_energy_cost_eur : null,
+      financial_coverage_complete:valid && cost.financial_coverage_complete === true,
       actual_complete:valid && cost.actual_complete === true,
       site_period_complete:valid && cost.site_period_complete === true,
       quality:String(cost.quality || 'UNKNOWN'),

@@ -1,9 +1,10 @@
 // Native Energy command authority. A canonical button advertises a literal,
 // backend-owned service invocation; availability is never inferred from HA IDs.
 function readEnergyCommandContract(gateway) {
-  const states=gateway?.host?.hass?.states || {};
+  const states=gateway?.host?.canonicalIndex?.nativeStateRefs ||
+    Object.entries(gateway?.host?.hass?.states || {});
   const grouped=new Map(),ambiguous=new Set();
-  for(const [entityId,state] of Object.entries(states)) {
+  for(const [entityId,state] of states) {
     const a=state?.attributes || {};
     if(a.canonical_contract !== 'RHI_ENERGY_CANONICAL_COMMAND_V1') continue;
     const id=String(a.asset_id || a.target_asset_id || '').trim();

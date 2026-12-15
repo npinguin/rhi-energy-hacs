@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from math import isfinite
 from time import perf_counter
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
@@ -62,6 +63,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         EnergyPlanningLayerSensor(entry, runtime, state["store"], "tactical"),
         EnergyPlanningLayerSensor(entry, runtime, state["store"], "operational"),
         EnergyPlannerSelectionSensor(entry, runtime),
+        EnergySpecialistChargingEnvelopeSensor(entry, runtime),
         EnergyNativePlanningHorizonSensor(entry, runtime, "D0", variant="effective"),
         EnergyNativePlanningHorizonSensor(entry, runtime, "D1", variant="effective"),
         EnergyNativePlanningHorizonSensor(entry, runtime, "D2", variant="effective"),
@@ -73,6 +75,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         EnergyConfigurationSensor(entry, manager, provider),
         EnergyBuildSensor(entry, manager, runtime, hass, state["store"]),
     ]
+    # An existing Basic Energy activity publication may already own this
+    # semantic scope. Explicit opt-in prevents a silent second Core producer
+    # during independent Basic/Premium installs and staged migration.
+    if entry.options.get("core_planning_activity_publication") is True:
+        entities.append(EnergyCorePlanningActivitySensor(entry, runtime))
+    # Explicit site binding and owner handoff: an installed Basic forecast may
+    # still own this scope. Never silently publish a competing financial source.
+    if (entry.options.get("core_finance_forecast_publication") is True
+            and isinstance(entry.options.get("core_finance_forecast_site_id"), str)
+            and entry.options["core_finance_forecast_site_id"].strip()):
+        entities.append(EnergyCoreFinanceForecastSensor(
+            entry, runtime, entry.options["core_finance_forecast_site_id"],
+        ))
     async_add_entities(entities)
     # Object-centric HA projection.  The add callback remains valid for the loaded
     # entity platform, so newly compiled logical objects appear without a restart.
@@ -88,6 +103,8 @@ class EnergyMeteringPeriodSensor(SensorEntity):
     """Exact persisted period integrals, field quality and attribution for HA UX."""
 
     _attr_has_entity_name = False
+    # Keep the live freshness marker, but HA Recorder already timestamps states.
+    _unrecorded_attributes = frozenset({"observed_at"})
     _attr_should_poll = False
 
     def __init__(self, entry, runtime, store, period_id: str):
@@ -110,7 +127,7 @@ class EnergyMeteringPeriodSensor(SensorEntity):
 
     def _row(self):
         source = self._store.data.get("metering") or {}
-        return next(row for row in metering_rows(source) if row["period_id"] == self._period_id)
+        return metering_rows(source, period_id=self._period_id)[0]
 
     @property
     def native_value(self):
@@ -166,6 +183,10 @@ class EnergyMeteringPeriodSensor(SensorEntity):
                 },
             },
             "flexible_assets_kwh": row["flexible_assets_kwh"],
+            "legacy_flexible_assets_kwh": row["legacy_flexible_assets_kwh"],
+            "legacy_flexible_total_kwh": row["legacy_flexible_total_kwh"],
+            "unattributed_flexible_kwh": row["unattributed_flexible_kwh"],
+            "flexible_attribution_quality": row["flexible_attribution_quality"],
             # Session identity and chronology come from Mobility physical
             # observations, while Energy owns interval metering and cost.
             # Bound native HA attributes; persistent history lives in the
@@ -203,6 +224,8 @@ class EnergyRetrospectiveSensor(SensorEntity):
     """Backend-owned evidence readiness; no synthetic objective score."""
 
     _attr_has_entity_name = False
+    # Keep the live freshness marker, but HA Recorder already timestamps states.
+    _unrecorded_attributes = frozenset({"observed_at"})
     _attr_should_poll = False
     _attr_name = "Energy Retrospective"
     _attr_suggested_object_id = "energy_retrospective"
@@ -352,20 +375,52 @@ _V2_METRICS = {
 }
 
 
-class EnergyNativePlanningHorizonSensor(SensorEntity):
-    """Native provider-neutral planning contract; no aggregate Public V2 transport."""
+class _NativePublicationSensor(SensorEntity):
+    """Publish one evaluated native contract per changed HA state write."""
 
     _attr_has_entity_name = False
     _attr_should_poll = False
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._last_content = None
+        self._publication_for_write = None
+
+    def _current_publication(self):
+        if self._publication_for_write is not None:
+            return self._publication_for_write
+        return self._publication()
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self._last_content = self._publication()
+        self.async_on_remove(self._runtime.add_callback(self._changed))
+
+    def _changed(self):
+        current = self._publication()
+        if current == self._last_content:
+            return
+        # HA reads state, availability and attributes synchronously during
+        # the write. Use one validated result, including one freshness clock.
+        self._publication_for_write = current
+        try:
+            self.async_write_ha_state()
+        finally:
+            self._publication_for_write = None
+        self._last_content = current
+
+
+class EnergyNativePlanningHorizonSensor(_NativePublicationSensor):
+    """Native provider-neutral planning contract; no aggregate Public V2 transport."""
+
     def __init__(self, entry, runtime, horizon_id: str, *, variant: str):
+        super().__init__()
         from .runtime.planning_publication import CONTRACTS
         if horizon_id not in {"D0", "D1", "D2"} or variant not in CONTRACTS:
             raise ValueError("native_planning_horizon_selector_invalid")
         self._runtime = runtime
         self._horizon_id = horizon_id
         self._variant = variant
-        self._last_content = None
         self._attr_name = (
             f"Energy Planning {horizon_id}"
             if variant == "effective" else f"Energy Baseline {horizon_id}"
@@ -388,22 +443,113 @@ class EnergyNativePlanningHorizonSensor(SensorEntity):
 
     @property
     def native_value(self):
-        return self._publication()["availability"]
+        return self._current_publication()["availability"]
 
     @property
     def extra_state_attributes(self):
-        return self._publication()
+        return self._current_publication()
 
-    async def async_added_to_hass(self):
-        await super().async_added_to_hass()
-        self._last_content = self._publication()
-        self.async_on_remove(self._runtime.add_callback(self._changed))
 
-    def _changed(self):
-        next_content = self._publication()
-        if next_content != self._last_content:
-            self._last_content = next_content
-            self.async_write_ha_state()
+class EnergySpecialistChargingEnvelopeSensor(_NativePublicationSensor):
+    """One native allocation source for the explicitly selected controller."""
+
+    _attr_name = "Energy Specialist Charging Capacity"
+    _attr_unique_id = "rhi_energy:planning:specialist_charging_envelope"
+    _attr_suggested_object_id = "energy_specialist_charging_capacity"
+
+    def __init__(self, entry, runtime):
+        super().__init__()
+        self._runtime = runtime
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, "logical:planning")},
+            "name": "Energy Planning",
+            "manufacturer": "Robotix Home Intelligence",
+            "model": "Energy logical object · Planning",
+            "sw_version": RELEASE,
+        }
+
+    def _publication(self):
+        return self._runtime.snapshot.get("specialist_charging_envelope") or {
+            "availability": "UNAVAILABLE", "reason": "energy_runtime_not_ready",
+            "kind": "binding_power_envelope", "authority": None, "intervals": []}
+
+    @property
+    def available(self):
+        return self._current_publication().get("authority") == "binding"
+
+    @property
+    def native_value(self):
+        return self._current_publication()["availability"]
+
+    @property
+    def extra_state_attributes(self):
+        return self._current_publication()
+
+
+class EnergyCorePlanningActivitySensor(_NativePublicationSensor):
+    """Owner read-only plan projection for the independent Core Planning V1."""
+
+    _attr_name = "Energy Core Planning Activities"
+    _attr_unique_id = "rhi_energy:planning:core_activities"
+    _attr_suggested_object_id = "energy_core_planning_activities"
+
+    def __init__(self, entry, runtime):
+        super().__init__()
+        self._runtime = runtime
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, "logical:planning")},
+            "name": "Energy Planning",
+            "manufacturer": "Robotix Home Intelligence",
+            "model": "Energy logical object · Planning",
+            "sw_version": RELEASE,
+        }
+
+    def _publication(self):
+        from .runtime.planning_publication import core_planning_activity_publication
+        return core_planning_activity_publication(self._runtime.snapshot)
+
+    @property
+    def native_value(self):
+        return self._current_publication()["state"]
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            key: value for key, value in self._current_publication().items()
+            if key != "state"
+        }
+
+
+class EnergyCoreFinanceForecastSensor(_NativePublicationSensor):
+    """Native kWh forecast evidence; Core Finance alone performs EUR valuation."""
+
+    _attr_name = "Energy Core Finance Forecast"
+    _attr_unique_id = "rhi_energy:finance:forecast"
+    _attr_suggested_object_id = "energy_core_finance_forecast"
+
+    def __init__(self, entry, runtime, site_id):
+        super().__init__()
+        self._runtime = runtime
+        self._site_id = site_id
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, "logical:planning")},
+            "name": "Energy Planning",
+            "manufacturer": "Robotix Home Intelligence",
+            "model": "Energy logical object · Planning",
+            "sw_version": RELEASE,
+        }
+
+    def _publication(self):
+        from .runtime.planning_publication import core_finance_forecast_publication
+        return core_finance_forecast_publication(self._runtime.snapshot, self._site_id)
+
+    @property
+    def native_value(self):
+        return self._current_publication()["state"]
+
+    @property
+    def extra_state_attributes(self):
+        return {key: value for key, value in self._current_publication().items() if key != "state"}
 
 
 class EnergyPlannerSelectionSensor(SensorEntity):
@@ -462,13 +608,14 @@ class EnergyPlannerSelectionSensor(SensorEntity):
         self.async_on_remove(self._runtime.add_callback(self.async_write_ha_state))
 
 
-class EnergyV2MetricSensor(SensorEntity):
+class EnergyV2MetricSensor(_NativePublicationSensor):
     """First-class HA metric read directly from canonical Energy truth."""
 
-    _attr_has_entity_name = False
-    _attr_should_poll = False
+    # Keep the live freshness marker, but HA Recorder already timestamps states.
+    _unrecorded_attributes = frozenset({"observed_at"})
 
     def __init__(self, entry, runtime, store, key: str) -> None:
+        super().__init__()
         self._entry = entry
         self._runtime = runtime
         self._store = store
@@ -508,18 +655,24 @@ class EnergyV2MetricSensor(SensorEntity):
         """Read the exact native-entity value and availability from domain-owned evidence."""
         return native_metric_evidence(self._key, self._runtime.snapshot, self._store.data)
 
+    def _publication(self):
+        return {
+            **self._evidence(),
+            "observed_at": self._runtime.snapshot.get("observed_at"),
+        }
+
     @property
     def native_value(self):
-        return self._evidence()["value"]
+        return self._current_publication()["value"]
 
     @property
     def available(self):
-        evidence = self._evidence()
+        evidence = self._current_publication()
         return evidence["availability"] == "AVAILABLE" and evidence["value"] is not None
 
     @property
     def extra_state_attributes(self):
-        evidence = self._evidence()
+        evidence = self._current_publication()
         return {
             "canonical_source": "rhi_energy.runtime",
             "metric_key": self._key,
@@ -534,13 +687,15 @@ class EnergyV2MetricSensor(SensorEntity):
             "period": evidence.get("period"),
             "actual_complete": evidence.get("actual_complete"),
             "evidence_method": evidence.get("evidence_method"),
-            "observed_at": self._runtime.snapshot.get("observed_at"),
+            "observed_at": evidence["observed_at"],
         }
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
-        self.async_on_remove(self._runtime.add_callback(self.async_write_ha_state))
-        self.async_on_remove(self._store.add_callback(self.async_write_ha_state))
+        # Only the financial metric reads the mutable period Store directly;
+        # every other metric consumes the already published runtime snapshot.
+        if self._key == "net_financial_result_eur":
+            self.async_on_remove(self._store.add_callback(self._changed))
 
 
 class _RuntimeSensor(_EnergySensor):
@@ -1111,9 +1266,9 @@ class _LogicalEnergySensor(SensorEntity):
     def _asset(self):
         # Runtime/model rows already contain governed parent_asset_id. Do not rebuild
         # the complete canonical graph from every HA entity getter.
-        for row in self._runtime.snapshot.get("logical_assets") or []:
-            if isinstance(row, dict) and str(row.get("asset_id") or "") == self._asset_id:
-                return row
+        row = self._runtime.logical_asset(self._asset_id)
+        if row is not None:
+            return row
         for row in (self._manager.domain_model or {}).get("logical_assets") or []:
             if isinstance(row, dict) and str(row.get("asset_id") or "") == self._asset_id:
                 return row
@@ -1158,14 +1313,34 @@ class EnergyLogicalAssetStatusSensor(_LogicalEnergySensor):
             return "STRUCTURAL"
         return asset.get("health") or asset.get("normalization_status") or "UNKNOWN"
 
-    def _appearance(self, asset: dict) -> dict:
-        # Energy-owned per-asset visual choice is persisted in the domain store.
-        # Producer-owned Mobility visuals are read-only and never shadowed.
+    def _stored_appearance(self) -> tuple:
         state = (self._hass.data.get(DOMAIN) or {}).get(self._entry.entry_id) or {}
         store = state.get("store")
         stored = getattr(store, "data", {}) or {}
         settings = stored.get("settings") or {}
         configured = ((settings.get("appearance") or {}).get(self._asset_id) or {}).get("visual_ref")
+        prop_id = f"appearance:{self._asset_id}:visual_ref"
+        operation = (stored.get("property_operation_state") or {}).get(prop_id) or {}
+        return configured, {
+            "status": operation.get("status"),
+            "requested_value": operation.get("requested_value"),
+            "readback_value": operation.get("readback_value"),
+            "reason": operation.get("reason"),
+        }
+
+    def _store_changed(self) -> None:
+        # A metering persistence notification is not an appearance change.
+        # Avoid materializing the full native status and source registry data.
+        current = self._stored_appearance()
+        if current == self._last_stored_appearance:
+            return
+        self.async_write_ha_state()
+        self._last_stored_appearance = current
+
+    def _appearance(self, asset: dict) -> dict:
+        # Energy-owned per-asset visual choice is persisted in the domain store.
+        # Producer-owned Mobility visuals are read-only and never shadowed.
+        configured, operation = self._stored_appearance()
         asset_type = str(asset.get("asset_type") or asset.get("object_class") or "").lower()
         source_domain = str(asset.get("source_domain") or "").lower()
         producer_ref = str(asset.get("visual_ref") or "")
@@ -1177,7 +1352,6 @@ class EnergyLogicalAssetStatusSensor(_LogicalEnergySensor):
         configured = None if producer_owned else str(configured or "").strip() or None
         effective = configured or producer_ref or None
         prop_id = f"appearance:{self._asset_id}:visual_ref"
-        operation = (stored.get("property_operation_state") or {}).get(prop_id) or {}
         editable = not producer_owned and bool(asset_type)
         return {
             "visual_ref": effective,
@@ -1191,12 +1365,7 @@ class EnergyLogicalAssetStatusSensor(_LogicalEnergySensor):
                 "property_id": prop_id,
                 "readback_property": prop_id,
             } if editable else {"supported": False, "reason": "producer_owned_visual"},
-            "appearance_operation": {
-                "status": operation.get("status"),
-                "requested_value": operation.get("requested_value"),
-                "readback_value": operation.get("readback_value"),
-                "reason": operation.get("reason"),
-            },
+            "appearance_operation": operation,
         }
 
     async def async_added_to_hass(self):
@@ -1204,7 +1373,8 @@ class EnergyLogicalAssetStatusSensor(_LogicalEnergySensor):
         state = (self._hass.data.get(DOMAIN) or {}).get(self._entry.entry_id) or {}
         store = state.get("store")
         if store is not None:
-            self.async_on_remove(store.add_callback(self.async_write_ha_state))
+            self._last_stored_appearance = self._stored_appearance()
+            self.async_on_remove(store.add_callback(self._store_changed))
 
     def _source_devices(self, asset: dict) -> list[dict]:
         registry = dr.async_get(self._hass)
@@ -1276,6 +1446,14 @@ class EnergyLogicalAssetStatusSensor(_LogicalEnergySensor):
 
 
 class EnergyLogicalPropertySensor(_LogicalEnergySensor):
+    # Physical cumulative quantity semantics, not a naming convention. Battery
+    # capacity and remaining energy are gauges even when named "...total...".
+    _CUMULATIVE_PROPERTIES = frozenset({
+        "grid_import.energy_total_kwh", "grid_export.energy_total_kwh",
+        "solar.ac_energy_total_kwh", "solar.generation_meter_energy_total_kwh",
+        "battery.energy_import_kwh", "battery.energy_export_kwh", "gas.total_m3",
+    })
+
     def __init__(self, entry, manager, runtime, asset_id: str, property_key: str) -> None:
         super().__init__(entry, manager, runtime, asset_id)
         self._property_key = property_key
@@ -1299,6 +1477,11 @@ class EnergyLogicalPropertySensor(_LogicalEnergySensor):
     def native_value(self):
         prop = self._property() or {}
         value = prop.get("value")
+        if self._property_key in self._CUMULATIVE_PROPERTIES:
+            if (prop.get("availability") != "AVAILABLE"
+                    or type(value) not in (int, float)
+                    or not isfinite(value) or value < 0):
+                return None
         # HA state is a scalar with a 255-character limit. A structured
         # canonical property retains its exact value in attributes; its
         # native state is only the number of published records, never a tariff.
@@ -1309,6 +1492,8 @@ class EnergyLogicalPropertySensor(_LogicalEnergySensor):
     @property
     def available(self):
         prop = self._property()
+        if self._property_key in self._CUMULATIVE_PROPERTIES and self.native_value is None:
+            return False
         return bool(prop and prop.get("availability") == "AVAILABLE")
 
     @property
@@ -1335,21 +1520,59 @@ class EnergyLogicalPropertySensor(_LogicalEnergySensor):
     @property
     def state_class(self):
         prop = self._property() or {}
+        if self._property_key in self._CUMULATIVE_PROPERTIES:
+            return SensorStateClass.TOTAL_INCREASING
         if isinstance(prop.get("value"), (list, dict, tuple)):
             return None
-        key = str(prop.get("property_key") or "")
         if prop.get("kind") in {"power", "battery"}:
             return SensorStateClass.MEASUREMENT
-        if prop.get("kind") in {"energy", "gas"} and ("total" in key or key.endswith("total_m3")):
-            return SensorStateClass.TOTAL_INCREASING
         return None
+
+    def _meter_source_epoch(self, prop):
+        """Finance V1 continuity marker for one exact physical counter."""
+        import hashlib
+        import json
+
+        if prop.get("derived"):
+            return None
+        ids = {value for value in (prop.get("binding_ids") or []) if value}
+        if prop.get("binding_id"):
+            ids.add(prop["binding_id"])
+        # A sum may conceal an individual counter reset; Finance registers
+        # physical sources independently, while Energy retains its aggregate.
+        if len(ids) != 1:
+            return None
+        binding = self._runtime._binding_index().get(next(iter(ids))) or {}
+        source = binding.get("source_identity") or {}
+        capability = binding.get("raw_capability_id") or prop.get("raw_capability_id")
+        entity_id = source.get("current_entity_id")
+        if (not isinstance(entity_id, str) or not entity_id.startswith("sensor.")
+                or not isinstance(capability, str) or not capability):
+            return None
+        registry_row = er.async_get(self.hass).async_get(entity_id)
+        if (registry_row is None or registry_row.disabled_by is not None
+                or registry_row.entity_id != entity_id
+                or registry_row.platform == DOMAIN):
+            return None
+        identity = []
+        for accepted, field in (("entity_registry_id", "id"),
+                                ("integration_domain", "platform"),
+                                ("config_entry_id", "config_entry_id"),
+                                ("unique_id", "unique_id")):
+            value = getattr(registry_row, field, None)
+            if not isinstance(value, str) or not value or source.get(accepted) != value:
+                return None
+            identity.append(value)
+        if source.get("device_registry_id") and source["device_registry_id"] != registry_row.device_id:
+            return None
+        return hashlib.sha256(json.dumps([*identity, capability], separators=(",", ":")).encode()).hexdigest()
 
     @property
     def extra_state_attributes(self):
         asset = self._asset() or {}
         prop = self._property() or {}
         presentation = property_presentation(str(asset.get("object_class") or ""), prop) if prop else {}
-        return {
+        attributes = {
             # Canonical HA property entities are the direct domain-to-UX surface.
             # Keep stable semantic/presentation metadata on the same entity instead
             # of requiring a second aggregate product model.
@@ -1402,3 +1625,9 @@ class EnergyLogicalPropertySensor(_LogicalEnergySensor):
             "binding_id": prop.get("binding_id"),
             "issues": list(prop.get("issues") or [])[:8],
         }
+        if self._property_key in self._CUMULATIVE_PROPERTIES:
+            attributes["rhi_meter_source_epoch"] = self._meter_source_epoch(prop)
+            attributes["value"] = self.native_value
+            if attributes["value"] is None:
+                attributes["availability"] = "UNAVAILABLE"
+        return attributes
